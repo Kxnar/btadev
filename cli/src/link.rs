@@ -109,13 +109,13 @@ pub enum Images {
     One(Vec<u8>),
 }
 
-fn read_exact(stream: &mut UnixStream, size: usize) -> io::Result<Vec<u8>> {
+fn read_exact(stream: &mut (impl Read + ?Sized), size: usize) -> io::Result<Vec<u8>> {
     let mut body = vec![0; size];
     stream.read_exact(&mut body)?;
     Ok(body)
 }
 
-fn read_message(stream: &mut UnixStream) -> io::Result<(u8, Vec<u8>)> {
+fn read_message(stream: &mut (impl Read + ?Sized)) -> io::Result<(u8, Vec<u8>)> {
     let head = read_exact(stream, 5)?;
     let size = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as usize;
     if size > MESSAGE_LIMIT {
@@ -124,7 +124,34 @@ fn read_message(stream: &mut UnixStream) -> io::Result<(u8, Vec<u8>)> {
     Ok((head[4], read_exact(stream, size)?))
 }
 
-fn exchange(stream: &mut UnixStream, request: &Request, timeout: Duration, mut part: impl FnMut(Part) -> io::Result<()>) -> io::Result<Value> {
+// On Windows, shutdown from a second handle can leave a blocking AF_UNIX read
+// asleep until its full timeout. Readiness also ends on startup errors or cancellation.
+#[cfg(windows)]
+struct ReadyReader<'a> {
+    socket: &'a mut UnixStream,
+    cancel: &'a Cancel,
+    deadline: Instant,
+}
+
+#[cfg(windows)]
+impl Read for ReadyReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            if self.cancel.is_cancelled() {
+                return Err(io::ErrorKind::ConnectionAborted.into());
+            }
+            if Instant::now() >= self.deadline {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            match self.socket.read(buf) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => sleep(Duration::from_millis(25)),
+                result => return result,
+            }
+        }
+    }
+}
+
+fn exchange(stream: &mut UnixStream, _cancel: &Cancel, request: &Request, timeout: Duration, mut part: impl FnMut(Part) -> io::Result<()>) -> io::Result<Value> {
     let (tool, args) = request.wire();
     let millis = (timeout.as_millis() as u64).max(1);
     let body = serde_json::to_vec(&json!({"tool": tool, "args": args, "timeout_ms": millis}))?;
@@ -134,6 +161,16 @@ fn exchange(stream: &mut UnixStream, request: &Request, timeout: Duration, mut p
     stream.set_write_timeout(Some(timeout + grace))?;
     stream.write_all(&(body.len() as u32).to_be_bytes())?;
     stream.write_all(&body)?;
+    #[cfg(windows)]
+    let mut reader;
+    #[cfg(windows)]
+    let stream: &mut dyn Read = if request.is_wait_ready() {
+        stream.set_nonblocking(true)?;
+        reader = ReadyReader { socket: stream, cancel: _cancel, deadline: Instant::now() + timeout + grace };
+        &mut reader
+    } else {
+        stream
+    };
     let mut about = None;
     loop {
         match read_message(stream)? {
@@ -247,7 +284,7 @@ fn transact(run: &Run, request: &Request, cancel: &Cancel, part: impl FnMut(Part
     cancel.attach(&stream).map_err(lost)?;
 
     let remaining = deadline.saturating_duration_since(Instant::now());
-    let message = exchange(&mut stream, request, remaining, part).map_err(lost)?;
+    let message = exchange(&mut stream, cancel, request, remaining, part).map_err(lost)?;
     let mut result = finish(message)?;
     if let Some(process) = process {
         drop(stream);
