@@ -9,7 +9,6 @@ import java.nio.ByteBuffer;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import javax.imageio.ImageIO;
-import org.lwjgl.opengl.GL41;
 import org.lwjgl.system.MemoryUtil;
 
 /** Read the completed GL back buffer on the game thread, encode on the calling thread. */
@@ -18,14 +17,118 @@ public final class Frames {
     private static volatile boolean recording, stop;
     private static String stage = "final";
     private static boolean white;
-    private static boolean fixed;
+    private static volatile boolean fixed;
+    private static long pendingNanos;
+    private static boolean scheduled;
+    private static long lastDraw;
+    private static boolean rendered;
+    private static int warmup;
     private static int pendingTicks;
     private static float partial;
     private static final boolean DEMAND =
             "demand".equals(System.getProperty("btadev.render")) && Boolean.getBoolean("btadev.hidden");
 
     public static boolean idle() {
-        return DEMAND && loaded() && frames > 20 && !busy.get() && !THREAD.awaited() && !Trace.running();
+        return DEMAND && loaded() && warmup >= 20 && !busy.get() && !THREAD.awaited() && !Trace.running();
+    }
+
+    public static boolean fixed() {
+        return fixed;
+    }
+
+    public static void beginDraw() {
+        RenderTimes.begin();
+    }
+
+    public static void endDraw() {
+        RenderTimes.end();
+        rendered = true;
+    }
+
+    // Called before the swap, even on loops which did not draw a world.
+    static void finishFrame() {
+        if (!rendered) {
+            lastDraw = 0;
+            return;
+        }
+        rendered = false;
+        long now = System.nanoTime();
+        if (lastDraw != 0) FRAMES.add(now - lastDraw);
+        lastDraw = now;
+        frames++;
+        if (warmup < 20) warmup++;
+        Trace.frame();
+    }
+
+    static void resetMetrics() {
+        lastDraw = 0;
+        warmup = 0;
+        rendered = false;
+        FRAMES.clear();
+        TICKS.clear();
+        RenderTimes.reset();
+    }
+
+    private static JsonObject timing(long n, long gpuSamples) {
+        var out = new JsonObject();
+        var intervals = FRAMES.summary(n, 16, 17, 33, 34, 50, 100);
+        var cpu = RenderTimes.CPU.summary(n);
+        var gpu = RenderTimes.GPU.summary(Math.min(n, gpuSamples));
+        if (intervals != null) out.add("frame_ms", intervals);
+        if (cpu != null) out.add("cpu_ms", cpu);
+        if (gpu != null) out.add("gpu_ms", gpu);
+        return out;
+    }
+
+    static JsonObject await(Call call) {
+        return measure(call, call.args.integer("frames", 1, 100_000));
+    }
+
+    static JsonObject performance(Call call) {
+        if (!DEMAND) {
+            var recent = THREAD.run(call, () -> {
+                var rate = FRAMES.rate();
+                return rate == null ? null : report(timing(1200, 1200), rate.count(), rate.elapsed());
+            });
+            if (recent != null) return recent;
+        }
+        return measure(call, 0);
+    }
+
+    // Begin at the first completed render after the request, excluding any prior idle interval.
+    private static JsonObject measure(Call call, int wanted) {
+        long[] first = {-1, 0, 0};
+        return THREAD.await(call, () -> "waiting for rendered frames", () -> {
+            if (lastDraw == 0) return null;
+            if (first[0] < 0) {
+                first[0] = frames;
+                first[1] = lastDraw;
+                first[2] = RenderTimes.submitted();
+                return null;
+            }
+            long drawn = frames - first[0], elapsed = lastDraw - first[1];
+            if (wanted > 0 ? drawn < wanted : drawn < 2 || elapsed < 1_000_000_000L) return null;
+            var client = timing(drawn, Math.max(0, RenderTimes.GPU.count() - first[2]));
+            if (wanted > 0) {
+                client.addProperty("frames", drawn);
+                client.addProperty("frame", frames);
+                return client;
+            }
+            return report(client, drawn, elapsed);
+        });
+    }
+
+    private static JsonObject report(JsonObject client, long drawn, long elapsed) {
+        client.addProperty("fps", Math.round(drawn * 1e9 / elapsed));
+        client.addProperty("fps_window_ms", elapsed / 1_000_000);
+        if (DEMAND) client.addProperty("rendering", "on_demand");
+        var vsync = net.minecraft.client.option.GameSettings.ENABLE_VSYNC.value;
+        client.addProperty("vsync", vsync);
+        if (!vsync) client.addProperty("framerate_limit", net.minecraft.client.option.GameSettings.CUSTOM_FPS_LIMIT.value);
+        var simulation = TICKS.report(mc.timer.ticksPerSecond, frozen, mc.isGamePaused);
+        if (simulation.has("tick_ms")) client.add("tick_ms", simulation.get("tick_ms"));
+        simulation.addProperty("source", "singleplayer");
+        return json("client", client, "server", simulation);
     }
 
     public static boolean worldOnly() {
@@ -35,13 +138,16 @@ public final class Frames {
     public static void beforeHud() {
         if (stage.equals("ui")) {
             float c = white ? 1 : 0;
-            GL41.glClearColor(c, c, c, 1);
-            GL41.glClear(GL41.GL_COLOR_BUFFER_BIT | GL41.GL_DEPTH_BUFFER_BIT);
+            Vulkan.clear(c);
         }
     }
 
     public static void timing() {
         if (!fixed) return;
+        if (scheduled) {
+            CaptureClock.advance(pendingNanos);
+            scheduled = false;
+        }
         mc.timer.frames = pendingTicks;
         mc.timer.partialTicks = partial;
         if (frozen) steps = pendingTicks;
@@ -80,36 +186,33 @@ public final class Frames {
         }
         byte[] rgba = new byte[w * h * 4];
         ByteBuffer pixels = MemoryUtil.memAlloc(rgba.length);
-        int old = GL41.glGetInteger(GL41.GL_READ_FRAMEBUFFER_BINDING);
-        int alignment = GL41.glGetInteger(GL41.GL_PACK_ALIGNMENT);
         try {
-            GL41.glBindFramebuffer(GL41.GL_READ_FRAMEBUFFER, 0);
-            GL41.glPixelStorei(GL41.GL_PACK_ALIGNMENT, 1);
-            GL41.glReadPixels(x, height - y - h, w, h, GL41.GL_RGBA, GL41.GL_UNSIGNED_BYTE, pixels);
+            Vulkan.read(x, height - y - h, w, h, pixels);
             for (int i = 0; i < h; i++) pixels.get((h - i - 1) * w * 4, rgba, i * w * 4, w * 4);
         } finally {
-            GL41.glPixelStorei(GL41.GL_PACK_ALIGNMENT, alignment);
-            GL41.glBindFramebuffer(GL41.GL_READ_FRAMEBUFFER, old);
             MemoryUtil.memFree(pixels);
         }
         for (int i = 3; i < rgba.length; i += 4) rgba[i] = (byte) 255;
         var info = json("frame", frames, "width", w, "height", h, "tick", tick);
+        Vulkan.describe(info);
         if (mc.currentScreen != null) info.addProperty("screen", Screens.name());
         if (mc.isGamePaused) info.addProperty("warning", "the open screen pauses the game");
         return new Image(w, h, rgba, info);
     }
 
-    private static Image take(Call c, boolean light, int ticks, float fraction) {
+    private static Image take(Call c, boolean light, int ticks, float fraction, long nanos) {
         long previous = THREAD.run(c, () -> {
             white = light;
             pendingTicks = ticks;
+            pendingNanos = nanos;
+            scheduled = fixed;
             partial = fraction;
             return frames;
         });
         return THREAD.await(
                 c,
                 () -> "waiting for the next frame",
-                () -> frames > previous + (ticks > 0 ? 1 : 0) ? read(c.args) : null);
+                () -> frames > previous + (fixed ? 1 : 0) ? read(c.args) : null);
     }
 
     private static void alpha(Image dark, Image light) {
@@ -124,6 +227,10 @@ public final class Frames {
         }
     }
 
+    static int videoFrames(double seconds, int fps) {
+        return (int) Math.max(1, Math.round(seconds * fps));
+    }
+
     static JsonElement request(Call c, Reply reply) throws IOException {
         var a = c.args;
         String action = a.string("action", "shot");
@@ -133,29 +240,32 @@ public final class Frames {
             return json("stopping", true);
         }
         if (!Set.of("shot", "capture", "record").contains(action)) return THREAD.run(c, () -> View.set(a, action));
-        if (!busy.compareAndSet(false, true)) throw new Failure("busy", "a capture is in progress");
         boolean sound = action.equals("record") && a.flag("sound", true);
+        if (!busy.compareAndSet(false, true)) throw new Failure("busy", "a capture is in progress");
         try (Audio.Tap tap = sound ? Audio.tap() : null) {
             int fps = a.integer("fps", 1, 240, 60);
             boolean video = action.equals("record"), single = action.equals("shot"), stepped = a.flag("fixed", false);
             double seconds = a.number("seconds", .05, 3600, 3600);
-            int count = video ? (int) Math.ceil(seconds * fps) : single ? 1 : a.integer("frames", 1, 600, 60);
+            int count = video ? videoFrames(seconds, fps) : single ? 1 : a.integer("frames", 1, 600, 60);
             stop = false;
             recording = video;
-            THREAD.run(c, () -> {
+            long started = System.nanoTime();
+            long start = THREAD.run(c, () -> {
                 stage = a.string("stage", "final");
                 fixed = stepped;
                 if (a.has("seed")) mc.currentWorld.rand.setSeed(a.integer("seed", 0, Integer.MAX_VALUE));
-                return true;
+                partial = 0;
+                return stepped ? Audio.hold() : 0L;
             });
-            long start = 0, index = -1;
+            long index = -1;
             int drawn = 0;
             while (drawn < count && !stop) {
                 int n = stepped ? ((drawn + 1) * 20 / fps - drawn * 20 / fps) : 0;
-                Image image = take(c, false, n, ((drawn + 1) * 20 % fps) / (float) fps);
-                if (stage.equals("ui")) alpha(image, take(c, true, 0, partial));
-                long now = System.nanoTime();
-                if (start == 0) start = now;
+                long nanos = (drawn + 1) * 1_000_000_000L / fps - drawn * 1_000_000_000L / fps;
+                Image image = take(c, false, n, ((drawn + 1) * 20 % fps) / (float) fps, nanos);
+                if (stage.equals("ui")) alpha(image, take(c, true, 0, partial, 0));
+                long now = CaptureClock.now();
+                if (!stepped && drawn == 0) start = now;
                 if (video) {
                     long next = stepped ? drawn : (now - start) * fps / 1_000_000_000L;
                     if (next >= count) break;
@@ -173,7 +283,11 @@ public final class Frames {
             }
             var result = json(
                     "frames", video ? (stop ? index + 1 : count) : drawn, "drawn", drawn, "dropped", new JsonArray());
-            if (tap != null) tap.finish(reply, start, System.nanoTime());
+            if (stepped) {
+                result.addProperty("fixed_fps", fps);
+                result.addProperty("elapsed_ms", (System.nanoTime() - started) / 1_000_000);
+            }
+            if (tap != null) tap.finish(reply, start, CaptureClock.now());
             else if (sound) result.addProperty("sound", "no loopback device");
             if (video)
                 result.addProperty("dropped", Math.max(0, result.get("frames").getAsInt() - drawn));
@@ -182,6 +296,8 @@ public final class Frames {
             recording = false;
             THREAD.cleanUp(() -> {
                 stage = "final";
+                CaptureClock.release();
+                scheduled = false;
                 fixed = false;
                 pendingTicks = 0;
                 white = false;

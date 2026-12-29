@@ -11,15 +11,15 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 const VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
-const INSTRUCTIONS: &str = "Drives a Better than Adventure! 8.0.1 client from this Gradle mod checkout. Flat worlds have grass at Y=6. Call mc_run \
+const INSTRUCTIONS: &str = "Drives a Better than Adventure! 8.0.1 client or dedicated server from this Gradle mod checkout. Flat worlds have grass at Y=6. Call mc_run \
 {\"action\":\"start\",\"name\":\"...\"} to start one without a window or sound in its own test world, then mc_wait \
 {\"for\":\"ready\"}, and mc_run {\"action\":\"stop\"} when done. A first start can take minutes. A game that the user or a shell \
 started with `btadev start` or `./gradlew -I \"$BTADEV_HOME/dev.gradle\" btadevClient` works too, and shows a window if the user wants to \
 watch. mc_run never stops that one. Calls act on a private test world. BTA single-player has one world. Use state registry block or item for IDs. Screen actions \
 need the revision from mc_tree. For more than a few steps use mc_batch, which runs btadev commands in one call, also test files: \
 {\"commands\":[\"interact 0 7 2\",\"wait screen ScreenContainer\",\"tree\",\"click slot 0 --revision {revision}\"]}. To wait for \
-time or any condition: mc_wait ticks and until. mc_state {\"target\":\"logs\"} has the game's log, and {\"target\":\"sounds\"} what can be heard. \
-After editing assets or Java, call mc_reload, with changed for everything edited. For data changes, restart_required, or code that already ran such \
+time or any condition: mc_wait ticks and until. mc_state {\"target\":\"logs\"} has the game's log, and {\"target\":\"sounds\"} recent sound requests. \
+After editing assets or Java, call mc_reload, with changed for everything edited. For registry changes, restart_required, or code that already ran such \
 as registering a block or item, stop the game and start it again.";
 
 fn base64(bytes: &[u8]) -> String {
@@ -42,15 +42,29 @@ fn write(message: &Value) {
 
 fn call(launches: &Launches, params: &Value, cancel: &Cancel) -> Result<Vec<Value>, Error> {
     let name = params["name"].as_str().unwrap_or_default();
-    let args = params.get("arguments").filter(|a| !a.is_null()).cloned().unwrap_or(json!({}));
+    let args = params.get("arguments").cloned().unwrap_or(json!({}));
+    let fields = args.as_object().ok_or_else(|| crate::usage("arguments must be an object"))?;
+    if let Some((key, _)) = fields.iter().find(|(_, value)| value.is_null()) {
+        return Err(crate::usage(format!("omit {key} instead of passing null")));
+    }
     if name == "mc_run" {
+        let allowed: &[&str] = match args["action"].as_str() {
+            Some("start") => &["action", "name", "server", "size", "terrain", "seed", "fresh"],
+            Some("stop") => &["action", "name", "timeout_ms"],
+            Some("status" | "select") => &["action", "name"],
+            _ => return Err(crate::usage("action is required: start, status, stop or select")),
+        };
+        if let Some(extra) = fields.keys().find(|k| !allowed.contains(&k.as_str())) {
+            return Err(crate::usage(format!("unexpected argument {extra} for mc_run {}", args["action"])));
+        }
         return launches.handle(args, cancel).map(|status| vec![json!({"type": "text", "text": status.to_string()})]);
     }
     if name == "mc_batch" {
         let batch: Batch = serde_json::from_value(args).map_err(|e| Error::new("bad_request", e.to_string()))?;
-        let lines = batch.commands.filter(|c| !c.is_empty()).ok_or_else(|| Error::new("bad_request", "commands is required"))?;
+        let lines = batch.commands;
+        crate::validate_batch(&lines)?;
         let mut steps = vec![];
-        let failed = scenario::batch(&launches.run()?, &lines, batch.fresh == Some(true), batch.keep_going == Some(true), cancel, |step| steps.push(step))?;
+        let failed = scenario::batch(&launches.run()?, &lines, batch.fresh, batch.keep_going, cancel, |step| steps.push(step))?;
         if failed > 0 {
             let message = format!("{failed} of {} commands failed", lines.len());
             return Err(Error { code: "batch_failed".into(), message, detail: Some(json!({"steps": steps, "not_run": lines.len().saturating_sub(steps.len())})) });
@@ -138,6 +152,35 @@ pub fn serve() {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_tool_calls_fail_before_run_selection() {
+        let launches = Launches::default();
+        for (name, args) in [
+            ("mc_run", json!({"action":"select","fresh":true})),
+            ("mc_run", json!({"action":"status","server":false})),
+            ("mc_run", json!({"action":"stop","size":"800x600"})),
+            ("mc_run", json!({"action":"start","fresh":null})),
+            ("mc_batch", json!({"commands":["state"],"timeout_ms":1})),
+            ("mc_batch", json!({"commands":[],"fresh":true})),
+            ("mc_batch", json!({"commands":["state","invalid"],"fresh":true})),
+            ("mc_state", json!([])),
+        ] {
+            let error = call(&launches, &json!({"name":name,"arguments":args}), &Cancel::default()).unwrap_err();
+            assert_eq!(error.code, "bad_request", "{name} {args}");
+        }
+    }
+
+    #[test]
+    fn tool_schemas_include_new_fields() {
+        let tools = tools();
+        let schema = |name| &tools.iter().find(|t| t.0 == name).unwrap().2;
+        assert_eq!(schema("mc_run")["properties"]["server"]["type"], "boolean");
+        assert!(schema("mc_batch")["properties"].get("timeout_ms").is_none());
+        assert_eq!(schema("mc_batch")["required"], json!(["commands"]));
+    }
+
     #[test]
     fn base64_pads() {
         assert_eq!(super::base64(b""), "");

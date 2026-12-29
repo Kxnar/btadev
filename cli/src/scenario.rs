@@ -12,7 +12,7 @@ use std::time::Instant;
 /// Splits a line like a shell does, without anything a shell would expand. A backslash takes a space, quote, # or
 /// another backslash after it as it is, between double quotes only a quote or backslash, and between single quotes
 /// nothing. Before anything else it stays, as in the paths of Windows.
-fn words(line: &str) -> Result<Vec<String>, Error> {
+pub(crate) fn words(line: &str) -> Result<Vec<String>, Error> {
     let mut out = vec![];
     let mut word: Option<String> = None;
     let mut quote = None;

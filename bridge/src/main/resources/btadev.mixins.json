@@ -2,6 +2,37 @@
   "required": true,
   "package": "dev.btadev.mixin",
   "compatibilityLevel": "JAVA_17",
-  "injectors": {"defaultRequire": 1},
-  "client": ["WindowMixin", "GameMixin", "GameAccess", "AssetMixin", "ProfilerMixin", "RenderMixin", "VisibilityMixin", "PickupMixin", "AudioMixin", "EventsMixin", "EventsMixin$Chat", "EventsMixin$Sound"]
+  "injectors": {
+    "defaultRequire": 1
+  },
+  "client": [
+    "WindowMixin",
+    "GameMixin",
+    "GameAccess",
+    "AssetMixin",
+    "RenderMixin",
+    "VisibilityMixin",
+    "PickupMixin",
+    "AudioMixin",
+    "EventsMixin$Chat",
+    "EventsMixin$Sound",
+    "MiningMixin",
+    "SettingsMixin",
+    "MiningAccess"
+  ],
+  "server": [
+    "ServerMixin"
+  ],
+  "mixins": [
+    "ProfilerMixin",
+    "EventsMixin",
+    "GameplayMixin",
+    "GameplayMixin$Craft",
+    "GameplayMixin$Impact",
+    "GameplayMixin$Level",
+    "GameplayMixin$Bounce",
+    "PathAccess",
+    "MobPathAccess",
+    "PathFinderMixin"
+  ]
 }

@@ -44,6 +44,23 @@ final class NewMixins {
     /** The annotations Mixin leaves on what it merged into a class. */
     private static final String MERGED = "org/spongepowered/asm/mixin/transformer/meta/";
 
+    // MixinAgent logs transformation errors and returns invalid bytes to Instrumentation.
+    // Preserve the cause before the JVM converts it into a ClassFormatError.
+    private static final ThreadLocal<Throwable> transformationError = new ThreadLocal<>();
+
+    static void replace(Instrumentation jvm, String mixin, ClassDefinition definition) throws Exception {
+        transformationError.remove();
+        try {
+            jvm.redefineClasses(definition);
+        } catch (ClassFormatError error) {
+            Throwable cause = transformationError.get();
+            if (cause != null) throw invalid(mixin, cause);
+            throw error;
+        } finally {
+            transformationError.remove();
+        }
+    }
+
     private static IMixinTransformer real;
 
     private final Instrumentation jvm;
@@ -87,6 +104,7 @@ final class NewMixins {
                                 Object result = method.invoke(transformer, args);
                                 return one ? keepInterfaces((byte[]) result) : result;
                             } catch (InvocationTargetException e) {
+                                if (one) transformationError.set(e.getCause());
                                 throw e.getCause();
                             }
                         }));

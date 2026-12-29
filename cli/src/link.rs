@@ -60,7 +60,7 @@ impl Cancel {
     }
 }
 
-const MAX_TIMEOUT: Duration = Duration::from_secs(3600);
+pub(crate) const MAX_TIMEOUT: Duration = Duration::from_secs(3600);
 
 fn default_timeout(request: &Request) -> Duration {
     let ticks = |n: Option<u32>| Duration::from_millis(50 * u64::from(n.unwrap_or(0)));
@@ -128,7 +128,10 @@ fn exchange(stream: &mut UnixStream, request: &Request, timeout: Duration, mut p
     let (tool, args) = request.wire();
     let millis = (timeout.as_millis() as u64).max(1);
     let body = serde_json::to_vec(&json!({"tool": tool, "args": args, "timeout_ms": millis}))?;
-    stream.set_read_timeout(Some(timeout + GRACE))?;
+    // Allow the bridge to deliver its own timeout, without adding five seconds to short probes.
+    let grace = if request.is_wait_ready() || request.is_stop() || matches!(request, Request::State(_)) { Duration::from_millis(250) } else { GRACE };
+    stream.set_read_timeout(Some(timeout + grace))?;
+    stream.set_write_timeout(Some(timeout + grace))?;
     stream.write_all(&(body.len() as u32).to_be_bytes())?;
     stream.write_all(&body)?;
     let mut about = None;
@@ -232,6 +235,9 @@ fn transact(run: &Run, request: &Request, cancel: &Cancel, part: impl FnMut(Part
     let lost = |e: io::Error| {
         if cancel.is_cancelled() {
             return Error::new("cancelled", "cancelled");
+        }
+        if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) {
+            return Error::new("timeout", "the game did not respond before the deadline");
         }
         let read_only = matches!(request, Request::State(_) | Request::Tree(_));
         let known = if read_only { "" } else { ". It may already have acted on the request" };

@@ -14,7 +14,7 @@ public final class View {
 
     public static void outline(float t) {
         if (highlights.isEmpty() || !loaded()) return;
-        highlights.removeIf(h -> h.end < System.nanoTime() || (h.entity != null && h.entity.isRemoved()));
+        highlights.removeIf(h -> h.end < CaptureClock.now() || (h.entity != null && h.entity.isRemoved()));
         var eye = mc.activeCamera;
         net.minecraft.client.render.renderer.GLRenderer.pushFrame();
         try {
@@ -74,7 +74,7 @@ public final class View {
     private static double[] from, to;
 
     static void frame() {
-        long now = System.nanoTime();
+        long now = CaptureClock.now();
         if (boxes != 0 && now >= boxes) {
             GameSettings.SHOW_COLLISION_BOXES.value = false;
             boxes = 0;
@@ -101,7 +101,7 @@ public final class View {
     }
 
     static JsonObject set(Args a, String action) {
-        long now = System.nanoTime();
+        long now = CaptureClock.now();
         long end = now + (long) (a.number("seconds", .01, 3600, 60) * 1e9);
         switch (action) {
             case "orbit", "pose" -> {

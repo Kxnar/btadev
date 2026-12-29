@@ -3,6 +3,7 @@
 // Only the requested development launch uses this script. Ordinary builds are unaffected.
 
 import groovy.json.JsonOutput
+import groovy.json.JsonSlurper
 import java.nio.channels.FileChannel
 import java.nio.channels.OverlappingFileLockException
 import java.nio.file.FileSystems
@@ -128,14 +129,49 @@ abstract class Working implements BuildService<Working.Parameters>, AutoCloseabl
     }
 
     private Object keeper
+    private Process compositor
+    private File displayDir
+
+    void privateDisplay(JavaExec task, String size) {
+        displayDir = Files.createTempDirectory(Path.of(parameters.base.get()), 'wl').toFile()
+        def config = new File(displayDir, 'sway.conf')
+        config.text = "output * mode ${size}\nxwayland disable\ndefault_border none\n"
+        def builder = new ProcessBuilder('sway', '-c', config.path).redirectError(ProcessBuilder.Redirect.INHERIT)
+        def env = builder.environment()
+        ['DISPLAY', 'WAYLAND_DISPLAY', 'SWAYSOCK', 'WAYLAND_SOCKET'].each { env.remove(it); task.environment.remove(it) }
+        env.putAll([XDG_RUNTIME_DIR: displayDir.path, WLR_BACKENDS: 'headless', WLR_RENDERER: 'gles2', WLR_LIBINPUT_NO_DEVICES: '1'])
+        try {
+            compositor = builder.start()
+        } catch (IOException e) {
+            throw new GradleException('btadev: headless Vulkan needs sway with GPU access. Install sway or use BTADEV_RENDERER=zink.', e)
+        }
+        for (int i = 0; i < 200 && compositor.isAlive(); i++) {
+            def socket = displayDir.listFiles()?.find { it.name ==~ /wayland-[0-9]+/ }
+            if (socket) {
+                task.environment('XDG_RUNTIME_DIR', displayDir.path)
+                task.environment('WAYLAND_DISPLAY', socket.name)
+                task.environment('XDG_SESSION_TYPE', 'wayland')
+                return
+            }
+            Thread.sleep(25)
+        }
+        throw new GradleException('btadev: private sway did not start. Check GPU permissions or use BTADEV_RENDERER=zink.')
+    }
+
 
     Working() {
-        try {
-            PrepareRun.prepareDirectories(parameters.base.get(), parameters.run.get())
-            keeper = LockKeeper.join(parameters.run.get())
-        } catch (IOException | GradleException | OverlappingFileLockException ignored) {
-            // If it matters, preparing the run says so.
+        def base = parameters.base.get()
+        def run = parameters.run.get()
+        PrepareRun.prepareBase(base)
+        // Cleanup takes this gate while inspecting and removing idle runs.
+        synchronized (("btadev cleanup " + base).intern()) {
+            keeper = FileChannel.open(Path.of(base, 'cleanup.lock'), StandardOpenOption.CREATE, StandardOpenOption.WRITE).withCloseable { gate ->
+                if (gate.tryLock() == null) throw new GradleException("btadev: cleanup in progress")
+                PrepareRun.prepareDirectories(base, run)
+                return LockKeeper.join(run)
+            }
         }
+        if (keeper == null) throw new GradleException("btadev: another build owns ${run}")
     }
 
     void expectTasks(boolean expected) {
@@ -143,6 +179,11 @@ abstract class Working implements BuildService<Working.Parameters>, AutoCloseabl
     }
 
     void close() {
+        if (compositor != null) {
+            compositor.destroy()
+            if (!compositor.waitFor(2, java.util.concurrent.TimeUnit.SECONDS)) compositor.destroyForcibly()
+        }
+        displayDir?.deleteDir()
         keeper?.leave()
         keeper = null
     }
@@ -159,7 +200,7 @@ class AnnounceWork implements Action<Task>, Serializable {
 
 /** Prepares the run directory just before the game starts. */
 class PrepareRun implements Action<Task>, Serializable {
-    String base, run, project, name, terrain, assets
+    String base, run, project, name, terrain, assets, side
     boolean fresh
     List<String> resources
     List<JavaSources> java
@@ -207,9 +248,13 @@ class PrepareRun implements Action<Task>, Serializable {
         }
     }
 
-    static void prepareDirectories(String base, String run) {
+    static void prepareBase(String base) {
         // One that is there already may have the usual rules of Windows. Those inside have their own.
         if (!System.getProperty('os.name').startsWith('Windows') || !Files.exists(Path.of(base))) makePrivate(Path.of(base))
+    }
+
+    static void prepareDirectories(String base, String run) {
+        prepareBase(base)
         makePrivate(Path.of(base, 'runs'))
         makePrivate(Path.of(run))
     }
@@ -230,9 +275,18 @@ class PrepareRun implements Action<Task>, Serializable {
                 throw new GradleException("btadev: a game already owns run '${name}' (${dir}). Stop it with 'btadev stop', or set BTADEV_RUN to use another run")
             }
             try {
-                def game = dir.resolve('client')
+                def game = dir.resolve(side)
                 makePrivate(game)
                 prepareWorld(game)
+                if (side == 'server') {
+                    def config = game.resolve('server.properties')
+                    if (Files.isSymbolicLink(config)) throw new GradleException("btadev: refusing linked server.properties")
+                    def (type, seed) = Files.readString(game.resolve('terrain')).trim().split(' ')
+                    // No public listener, LAN announcement or user-selected save directory.
+                    Files.write(config, ['server-ip=127.0.0.1', 'server-port=0', 'level-name=btadev',
+                            'online-mode=true', 'view-distance=4', 'level-seed=' + seed,
+                            'world-type=minecraft:' + (type == 'flat' ? 'flat' : 'overworld.extended')])
+                }
                 Files.write(dir.resolve('resources'), resources)
                 Files.writeString(dir.resolve('java.json'), JsonOutput.toJson(java.collect { it.describe() }))
                 if (assets != null && !Files.exists(game.resolve('resources'))) {
@@ -258,10 +312,11 @@ class PrepareRun implements Action<Task>, Serializable {
 
     /** Decides what the test world is made of, as "flat 0" or "normal SEED". A world that exists keeps its terrain. */
     private void prepareWorld(Path game) {
-        def world = game.resolve('saves/btadev')
+        def world = game.resolve(side == 'server' ? 'btadev' : 'saves/btadev')
+        if (Files.isSymbolicLink(game.resolve('saves')) || Files.isSymbolicLink(world))
+            throw new GradleException('btadev: refusing a linked save')
         def note = game.resolve('terrain')
         if (fresh) {
-            if (Files.isSymbolicLink(game.resolve('saves')) || Files.isSymbolicLink(world)) throw new GradleException("btadev: refusing a linked saves directory")
             if (Files.exists(world)) Files.walk(world).withCloseable { paths ->
                 paths.sorted(Comparator.reverseOrder()).forEach { Files.delete(it) }
             }
@@ -331,7 +386,7 @@ def configureBta = { Project project ->
     def (String name, File base, String root, File run) = runOf(project.rootDir)
 
     def resources = [mainSet].collectMany { set ->
-        set.resources.srcDirs.findAll { it.directory }.collect { "${it.canonicalPath}\t${set.output.resourcesDir.absolutePath}".toString() }
+        set.resources.srcDirs.collect { "${it.canonicalPath}\t${set.output.resourcesDir.absolutePath}".toString() }
     }
 
     def java = [mainSet].collect { set ->
@@ -359,6 +414,12 @@ def configureBta = { Project project ->
     if (linux && asked('BTADEV_HEADLESS') == null && !System.getenv('DISPLAY') && !System.getenv('WAYLAND_DISPLAY')) headless = true
     def hidden = headless || unseen || asked('BTADEV_HIDDEN') in ['1', 'true']
 
+    def renderer = asked('BTADEV_RENDERER') ?: 'opengl'
+    if (!(renderer in ['opengl', 'zink', 'vulkan'])) throw new GradleException('btadev: BTADEV_RENDERER must be opengl, zink or vulkan')
+    if (renderer == 'zink' && !linux) throw new GradleException('btadev: Zink requires Linux and Mesa')
+    def privateDisplay = headless && renderer == 'vulkan'
+    if (privateDisplay) headless = false
+
     def render = asked('BTADEV_RENDER') ?: ''
     if (!(render in ['', 'always', 'demand'])) throw new GradleException("btadev: BTADEV_RENDER must be demand or always, not '${render}'")
 
@@ -376,56 +437,107 @@ def configureBta = { Project project ->
     }
     project.tasks.configureEach { if (it.name != 'btadevAnnounce') it.mustRunAfter(announce) }
 
-    def dir = new File(run, 'client')
-    def prepare = new PrepareRun(base: base.path, run: run.path, project: root,
-            name: name, resources: resources, java: java, terrain: terrain, fresh: fresh, assets: game.resources?.path)
-    def release = System.getenv('BTADEV_JAR')
-    if (release) prepare.java = []
-    def mod = release ? project.file(release) : project.tasks.named('jar').get().archiveFile.get().asFile
-    def extra = (System.getenv('BTADEV_MODS') ?: '').split(File.pathSeparator).findAll { it }.collect { project.file(it) }
-    // Include other Fabric mods declared as runtime dependencies. The game's own
-    // libraries stay pinned to Prism and the bridge never enters a project configuration.
-    def runtime = project.configurations.runtimeClasspath
-    def better = jetbrains(project, 17)
-    project.tasks.register('btadevClient', JavaExec) { task ->
-        task.dependsOn(announce)
-        if (!release) task.dependsOn(project.tasks.named('jar'), runtime.buildDependencies)
-        task.usesService(service)
-        task.classpath = project.files(game.loader, game.client, game.beta, game.mixin,
-                project.fileTree(new File(toolkit, 'runtime')) { include '*.jar' })
-        task.workingDir = dir
-        task.mainClass = 'net.fabricmc.loader.impl.launch.knot.KnotClient'
-        task.args '--gameDir', dir.path, '--username', 'btadev', '--uuid', '7acc3675-7bc2-36ad-aae6-b6c1aa312367'
-        task.jvmArgs '-Xmx2g', "-javaagent:${game.mixin}"
-        if (better) {
-            task.executable = better.path
-            task.jvmArgs '-XX:+AllowEnhancedClassRedefinition'
-        }
-        task.systemProperties([
-            'btadev.run': run.path, 'btadev.release': release != null, 'btadev.render': render,
-            'btadev.headless': headless, 'btadev.hidden': hidden, 'btadev.size': size ?: '854x480',
-        ])
-        // The bridge reads an OpenGL framebuffer. Keep BTA Optimisations on its GL backend for this JVM.
-        task.systemProperty('btaopt.renderer', 'opengl')
-        if (hidden) task.environment('ALSOFT_DRIVERS', 'null')
-        if (hidden) task.systemProperty("java.awt.headless", "true")
-        if (headless) task.systemProperty('org.lwjgl.glfw.libname', new File(toolkit, 'runtime/libglfw.so').path)
-        if (headless) task.environment('EGL_PLATFORM', 'surfaceless')
-        task.doFirst {
-            ([bridge, mod] + extra).each { if (!it.exists()) throw new GradleException("btadev: missing $it") }
-            new ZipFile(mod).withCloseable { zip ->
-                if (!zip.getEntry('fabric.mod.json')) throw new GradleException("btadev: $mod contains no fabric.mod.json. Set BTADEV_JAR to the built mod JAR.")
-            }
-            def mods = [bridge, mod] + extra
+    def serverJar = project.file(System.getenv('BTADEV_SERVER_JAR') ?: project.findProperty('btadevServerJar') ?:
+            new File(gradle.gradleUserHomeDir, 'caches/fabric-loom/8.0.1/minecraft-server.jar'))
+    ['client', 'server'].each { side ->
+        def server = side == 'server'
+        def dir = new File(run, side)
+        def prepare = new PrepareRun(base: base.path, run: run.path, project: root,
+                name: name, resources: resources, java: java, terrain: terrain, fresh: fresh, side: side, assets: server ? null : game.resources?.path)
+        def release = System.getenv('BTADEV_JAR') ?: null
+        if (release) prepare.java = []
+        def archive = release ? null : project.tasks.named('jar').get()
+        def mod = release ? project.file(release) : archive.archiveFile.get().asFile
+        def extra = (System.getenv('BTADEV_MODS') ?: '').split(File.pathSeparator).findAll { it }.collect { project.file(it) }
+        def runtime = release ? null : project.configurations.runtimeClasspath
+        def better = jetbrains(project, 17)
+        project.tasks.register(server ? 'btadevServer' : 'btadevClient', JavaExec) { task ->
+            task.dependsOn(announce)
             if (!release) {
-                runtime.files.findAll { it.isFile() && it.name.endsWith('.jar') && !game.values().contains(it) }.each { dependency ->
-                    new ZipFile(dependency).withCloseable { zip ->
-                        if (zip.getEntry('fabric.mod.json')) mods.add(dependency)
+                task.dependsOn(archive, runtime.buildDependencies)
+                task.notCompatibleWithConfigurationCache('Checks the jar task outcome before launching')
+            }
+            task.usesService(service)
+            task.classpath = project.files(game.loader, server ? [serverJar] : [game.client, game.beta], game.mixin,
+                    project.fileTree(new File(toolkit, 'runtime')) { include '*.jar' })
+            task.workingDir = dir
+            task.mainClass = 'net.fabricmc.loader.impl.launch.knot.Knot' + side.capitalize()
+            if (server) task.args 'nogui'
+            else task.args '--gameDir', dir.path, '--username', 'btadev', '--uuid', '7acc3675-7bc2-36ad-aae6-b6c1aa312367'
+            task.jvmArgs '-Xmx2g', "-javaagent:${game.mixin}"
+            if (better) {
+                task.executable = better.path
+                task.jvmArgs '-XX:+AllowEnhancedClassRedefinition'
+            }
+            task.systemProperties([
+                'btadev.run': run.path, 'btadev.release': release != null, 'btadev.render': render,
+                'btadev.headless': headless, 'btadev.hidden': hidden, 'btadev.size': size ?: '854x480',
+            ])
+            if (server) {
+                task.systemProperty('java.awt.headless', 'true')
+            } else {
+                task.systemProperty('btadev.renderer', renderer)
+                task.systemProperty('btaopt.renderer', renderer == 'vulkan' ? 'vulkan' : 'opengl')
+                if (renderer == 'vulkan') task.systemProperty('btaopt.disable.frameFlight', 'true')
+                if (renderer == 'zink') {
+                    task.environment('MESA_LOADER_DRIVER_OVERRIDE', 'zink')
+                    task.environment('GALLIUM_DRIVER', 'zink')
+                }
+                if (hidden) task.environment('ALSOFT_DRIVERS', 'null')
+                if (hidden) task.systemProperty("java.awt.headless", "true")
+                if (headless) task.systemProperty('org.lwjgl.glfw.libname', new File(toolkit, 'runtime/libglfw.so').path)
+                if (headless) task.environment('EGL_PLATFORM', 'surfaceless')
+            }
+            task.doFirst {
+                if (server && !serverJar.isFile())
+                    throw new GradleException("btadev: no BTA 8.0.1 server at $serverJar. Set BTADEV_SERVER_JAR to your server JAR.")
+                if (archive != null) {
+                    def state = archive.state
+                    if (!archive.enabled || !state.executed || state.noSource ||
+                            ((state.skipped || !state.didWork) && !state.upToDate && state.skipMessage != 'FROM-CACHE')) {
+                        throw new GradleException("btadev: ${archive.path} was disabled or skipped. Refusing a stale ${mod}. Set BTADEV_JAR to explicitly test an existing artifact.")
                     }
                 }
+                def mods = [bridge, mod] + extra
+                mods.each { if (!it.exists()) throw new GradleException("btadev: missing $it") }
+                def metadata = new ZipFile(mod).withCloseable { zip ->
+                    def entry = zip.getEntry('fabric.mod.json')
+                    if (!entry) throw new GradleException("btadev: $mod contains no fabric.mod.json. Set BTADEV_JAR to the built mod JAR.")
+                    zip.getInputStream(entry).withCloseable { new JsonSlurper().parse(it, 'UTF-8') }
+                }
+                if (!(metadata.id instanceof String) || metadata.id.isBlank()) throw new GradleException("btadev: missing mod ID in $mod")
+                def environment = metadata.environment ?: '*'
+                if (!(environment in ['*', side])) throw new GradleException("btadev: ${metadata.id} targets ${environment}, cannot launch on ${side}")
+                task.systemProperty('btadev.modId', metadata.id)
+                task.systemProperty('btadev.modPath', mod.canonicalPath)
+
+                // Fabric must resolve and filter mods itself. Only ordinary libraries belong
+                // on the JVM classpath, after the pinned game, loader, ASM and native jars.
+                if (runtime != null) {
+                    // A dependency may resolve the same library at another version or path.
+                    def module = { File file -> file.name.replaceFirst(/-[bv]?[0-9].*\.jar$/, '.jar') }
+                    def pinned = task.classpath.files.collect(module) as Set
+                    runtime.files.each { dependency ->
+                        if (dependency in mods || module(dependency) in pinned) return
+                        if (dependency.directory) {
+                            if (new File(dependency, 'fabric.mod.json').isFile()) mods.add(dependency)
+                            else task.classpath(dependency)
+                        } else if (dependency.name.endsWith('.jar')) {
+                            new ZipFile(dependency).withCloseable { zip ->
+                                if (zip.getEntry('fabric.mod.json')) mods.add(dependency)
+                                else task.classpath(dependency)
+                            }
+                        }
+                    }
+                }
+                task.systemProperty('fabric.addMods', mods*.absolutePath.unique().join(File.pathSeparator))
+                if (!server && renderer == 'vulkan' && !mods.any { file ->
+                    if (file.directory) return new File(file, "dev/kxnar/bta/vulkan/OpenGlOnVulkan.class").isFile()
+                    new ZipFile(file).withCloseable { it.getEntry('dev/kxnar/bta/vulkan/OpenGlOnVulkan.class') != null }
+                }) throw new GradleException('btadev: Vulkan requires BTA Optimisations 0.3.0. Set BTADEV_MODS to its JAR path.')
+                prepare.execute(task)
+                if (!server && privateDisplay) service.get().privateDisplay(task, size ?: '854x480')
             }
-            task.systemProperty('fabric.addMods', mods*.absolutePath.unique().join(File.pathSeparator))
-            prepare.execute(task)
         }
     }
 }

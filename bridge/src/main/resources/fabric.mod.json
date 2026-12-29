@@ -3,6 +3,6 @@
   "id": "btadev",
   "name": "btadev development bridge",
   "version": "0.1.0",
-  "environment": "client",
+  "environment": "*",
   "mixins": ["btadev.mixins.json"]
 }

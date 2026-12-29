@@ -15,7 +15,8 @@ final class Walk {
 
         boolean clear() {
             var w = mc.currentWorld;
-            return y > 0 && w.isBlockLoaded(x, y, z) && w.isAirBlock(x, y, z) && w.isAirBlock(x, y + 1, z);
+            return y > 0 && y + 1 < w.getHeightBlocks() && Reads.resident(new TilePos(x, y, z))
+                    && w.isAirBlock(x, y, z) && w.isAirBlock(x, y + 1, z);
         }
 
         boolean ground() {
@@ -26,6 +27,7 @@ final class Walk {
     private record Path(Cell cell, Path parent, int cost, double estimate) {}
 
     private static List<Cell> route(TilePosc to) {
+        Reads.check(to);
         var p = mc.thePlayer;
         Cell start = new Cell((int) Math.floor(p.x), (int) Math.round(p.y - p.heightOffset), (int) Math.floor(p.z));
         Cell end = new Cell(to.x(), to.y(), to.z());
@@ -45,7 +47,10 @@ final class Walk {
                 int x = c.x + (i == 0 ? 1 : i == 1 ? -1 : 0), z = c.z + (i == 2 ? 1 : i == 3 ? -1 : 0);
                 for (int dy = 1; dy >= -3; dy--) {
                     var next = new Cell(x, c.y + dy, z);
-                    if (!next.clear()) break;
+                    if (!next.clear()) {
+                        if (dy == 1) continue;
+                        break;
+                    }
                     if (!next.ground()) continue;
                     if (!seen.contains(next))
                         open.add(new Path(next, node, node.cost + 1, node.cost + 1 + next.distance(end)));
@@ -70,7 +75,7 @@ final class Walk {
     }
 
     private static void walk(Call call, Queue<Cell> path, int ticks, boolean follow) {
-        var held = new ArrayList<Integer>();
+        var held = new ArrayList<Actions.Key>();
         try {
             for (int i = 0; i < ticks; i++) {
                 int move = THREAD.run(call, () -> {
@@ -97,8 +102,8 @@ final class Walk {
                 if (move < 0) return;
                 if (held.size() != move) {
                     Actions.release(held);
-                    if (move > 0) Actions.hold(call, held, Actions.key("forward"));
-                    if (move == 2) Actions.hold(call, held, Actions.key("jump"));
+                    if (move > 0) Actions.hold(call, held, "forward");
+                    if (move == 2) Actions.hold(call, held, "jump");
                 }
                 Router.advance(call, 1);
             }

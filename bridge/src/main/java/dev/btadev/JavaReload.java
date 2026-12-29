@@ -507,7 +507,8 @@ final class JavaReload {
             for (Swap next : mixins) {
                 // Counted before it succeeds: a mixin with several targets may reach only some of them.
                 applied.add(next);
-                for (ClassDefinition definition : next.to(next.running)) jvm.redefineClasses(definition);
+                for (ClassDefinition definition : next.to(next.running))
+                    NewMixins.replace(jvm, next.fresh.name, definition);
             }
             for (String mixin : removed) intake.remove(mixin, after);
             for (String mixin : added) intake.add(mixin, after);

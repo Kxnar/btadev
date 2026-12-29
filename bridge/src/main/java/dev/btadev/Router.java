@@ -9,7 +9,7 @@ public final class Router {
     private static final AtomicBoolean changing = new AtomicBoolean();
 
     static boolean hasClient() {
-        return true;
+        return !dedicated;
     }
 
     static GameThread clientThread() {
@@ -17,22 +17,21 @@ public final class Router {
     }
 
     static JsonElement handle(Call call, Reply reply) throws Exception {
+        Validation.check(call);
         var a = call.args;
+        if (dedicated) Dedicated.validate(call);
         String action = a.string("action", "");
         if (call.tool.equals("mc_wait") && a.string("for").equals("ready")) {
-            return THREAD.await(call, () -> "world has not rendered", () -> {
-                if (failed != null) throw failed;
-                return loaded() && frames > 1 ? Reads.summary() : null;
-            });
+            return awaitReady(call);
         }
-        if (!action.equals("stop"))
+        if (!(call.tool.equals("mc_world") && action.equals("stop")))
             THREAD.run(call, () -> {
                 if (failed != null) throw failed;
                 if (!loaded()) throw GameThread.notReady("server");
-                if (mc.isMultiplayerWorld())
+                if (!dedicated && mc.isMultiplayerWorld())
                     throw new Failure("wrong_world", "btadev only operates on its local world");
                 if (a.has("dimension")) {
-                    var current = mc.currentWorld.dimension;
+                    var current = level().dimension;
                     int id = current.id;
                     String name = current == net.minecraft.core.world.Dimension.OVERWORLD
                             ? "overworld"
@@ -49,12 +48,25 @@ public final class Router {
             });
         switch (call.tool) {
             case "mc_state":
-                return THREAD.run(call, () -> Reads.state(a));
+                String target = a.string("target", "summary");
+                if (target.equals("performance")) {
+                    if (dedicated) return THREAD.run(call, () -> json("server", TICKS.report(Dedicated.rate, frozen, false)));
+                    return Frames.performance(call);
+                }
+                return THREAD.run(call, () -> switch (target) {
+                    case "options", "keys" -> Settings.state(a);
+                    case "menu", "navigation", "mining", "redstone" -> Inspect.state(a);
+                    case "events" -> events(a);
+                    case "sounds" -> Sounds.state(a);
+                    case "recipe" -> Recipes.read(a.string("id"));
+                    default -> Reads.state(a);
+                });
             case "mc_tree":
                 return THREAD.run(
                         call, () -> a.string("view", "screen").equals("tooltip") ? Screens.tooltip() : Screens.tree());
             case "mc_screenshot":
-                return Frames.request(call, reply);
+                if (!a.flag("fixed", false)) return Frames.request(call, reply);
+                break;
             case "mc_trace":
                 return action.equals("start") ? Trace.start(call) : Trace.stop(call);
             case "mc_wait":
@@ -64,8 +76,26 @@ public final class Router {
         if (!changing.compareAndSet(false, true)) throw new Failure("busy", "another request is changing this game");
         try {
             return switch (call.tool) {
-                case "mc_act" -> Actions.act(call);
-                case "mc_world" -> THREAD.run(call, () -> Commands.execute(call));
+                case "mc_screenshot" -> Frames.request(call, reply);
+                case "mc_act" -> {
+                    if (!java.util.Set.of("set_option", "reset_options", "bind_key", "reset_keys").contains(action))
+                        yield Actions.act(call);
+                    var result = THREAD.run(call, () -> Settings.act(a));
+                    THREAD.next(call, 1);
+                    yield result;
+                }
+                case "mc_world" -> {
+                    var out = THREAD.run(call, () -> {
+                        if (action.equals("events")) return Gameplay.record(a);
+                        if (action.equals("stop")) {
+                            if (dedicated) Tweaks.restoreAll(false);
+                            else ClientWorld.restore();
+                        }
+                        return Commands.execute(call);
+                    });
+                    if (action.equals("reset")) yield awaitReady(call);
+                    yield out;
+                }
                 case "mc_wait" -> await(call);
                 case "mc_reload" ->
                     switch (action) {
@@ -95,86 +125,68 @@ public final class Router {
         }
     }
 
-    private static boolean matched(int value, String result) {
-        if (result.isEmpty()) return value > 0;
-        String[] parts = result.split("\\.\\.", -1);
-        try {
-            if (parts.length == 1) return value == Integer.parseInt(parts[0]);
-            if (parts.length == 2)
-                return (parts[0].isEmpty() || value >= Integer.parseInt(parts[0]))
-                        && (parts[1].isEmpty() || value <= Integer.parseInt(parts[1]));
-        } catch (NumberFormatException ignored) {
+    private static final Simulation simulation = new Simulation(THREAD) {
+        long tick() { return World.tick; }
+        boolean paused() { return !dedicated && mc.isGamePaused; }
+        boolean frozen() { return frozen; }
+        void freeze(boolean value) { frozen = value; }
+        void steps(int n) { steps = n; }
+        float rate() { return dedicated ? Dedicated.rate : mc.timer.ticksPerSecond; }
+        void rate(float value) {
+            if (dedicated) Dedicated.rate = value;
+            else mc.timer.ticksPerSecond = value;
         }
-        throw Failure.badRequest("invalid result range");
+        JsonObject command(String query) { return Commands.run(query); }
+    };
+
+    static void afterTick() {
+        simulation.boundary();
+    }
+
+    private static JsonObject awaitReady(Call call) {
+        return THREAD.await(call, () -> "world has not rendered", () -> {
+            if (failed != null) throw failed;
+            return ready() ? Reads.summary() : null;
+        });
+    }
+
+    static JsonObject events(Args a) {
+        return Bridge.EVENTS.read(a.string("id", a.string("event", "any")),
+                a.string("after", null), a.integer("limit", 1, 1000, 100));
     }
 
     private static JsonElement await(Call call) {
         var a = call.args;
         String what = a.string("for");
-        String cursor = a.string("after", Bridge.EVENTS.cursor());
-        int count = a.integer("ticks", 1, 1000000, 100);
-        if (what.equals("frames")) {
-            int n = a.integer("frames", 1, 100000);
-            long goal = THREAD.run(call, () -> frames + n);
-            return THREAD.await(
-                    call,
-                    () -> "waiting for frames",
-                    () -> frames >= goal ? json("frames", n, "frame_ms", FRAMES.summary(n, 16, 33, 50)) : null);
+        if (what.equals("frames")) return Frames.await(call);
+        if (what.equals("screen"))
+            return THREAD.await(call, () -> "waiting for screen",
+                    () -> Screens.matches(a.string("screen")) ? Screens.tree() : null);
+        if (what.equals("block")) {
+            var pos = a.pos("pos");
+            String block = a.string("block");
+            return THREAD.await(call, () -> "waiting for block",
+                    () -> Commands.matches(pos, block) ? Reads.block(pos) : null);
         }
-        if (what.equals("event") || what.equals("sound") || what.equals("block") || what.equals("screen")) {
+        if (what.equals("event") || what.equals("sound")) {
+            String[] cursor = {a.string("after", Bridge.EVENTS.cursor())};
+            String kind = a.string("event", "any");
             return THREAD.await(call, () -> "waiting for " + what, () -> {
-                if (what.equals("screen")) {
-                    String want = a.string("screen");
-                    var tree = Screens.tree();
-                    if (want.equals(Screens.name())
-                            || (mc.currentScreen != null
-                                    && want.equals(tree.get("class").getAsString()))
-                            || (want.equals("minecraft:generic_9x3")
-                                    && Screens.name().equals("ScreenContainer")
-                                    && tree.getAsJsonArray("slots").size() == 63)) return tree;
-                    return null;
+                boolean sound = what.equals("sound");
+                var result = sound ? Bridge.EVENTS.sounds(a.string("sound", null), cursor[0], 256)
+                        : Bridge.EVENTS.read(kind, cursor[0], 100);
+                cursor[0] = result.get("cursor").getAsString();
+                var events = result.getAsJsonArray("events");
+                if (sound) {
+                    var it = events.iterator();
+                    while (it.hasNext()) if (it.next().getAsJsonObject().has("problem")) it.remove();
                 }
-                if (what.equals("block")) {
-                    var pos = a.pos("pos");
-                    return mc.currentWorld.getBlockType(pos) == Reads.blockType(a.string("block"))
-                            ? Reads.block(pos)
-                            : null;
-                }
-                var result = what.equals("sound")
-                        ? Bridge.EVENTS.sounds(a.string("sound", null), cursor, 256)
-                        : Bridge.EVENTS.read(a.string("event", "any"), cursor, 100);
-                return result.getAsJsonArray("events").isEmpty() ? null : result;
+                if (!events.isEmpty()) return result;
+                if (Events.OPTIONAL.contains(kind) && !Bridge.EVENTS.records(kind))
+                    throw new Failure("not_recorded", "enable " + kind + " with events record first");
+                return null;
             });
         }
-        if (what.equals("step") || what.equals("pause") || what.equals("resume"))
-            THREAD.run(call, () -> frozen = !what.equals("resume"));
-        boolean rate = what.equals("tick_rate") || a.has("rate");
-        boolean wasFrozen = THREAD.run(call, () -> frozen);
-        if (rate)
-            THREAD.run(call, () -> {
-                mc.timer.ticksPerSecond = (float) a.number("rate", 1, 10000);
-                frozen = true;
-                return true;
-            });
-        try {
-            if (what.equals("until")) {
-                String query = a.string("command");
-                for (int i = 0; i <= count; i++) {
-                    var out = THREAD.run(call, () -> Commands.run(query));
-                    if (matched(out.get("result").getAsInt(), a.string("result", ""))) return out;
-                    if (i < count) advance(call, 1);
-                }
-                throw new Failure("not_met", "condition did not match after " + count + " ticks");
-            }
-            if (what.equals("step") || what.equals("ticks") || what.equals("tick_rate"))
-                advance(call, a.integer("ticks", 1, 1000000));
-            return THREAD.run(call, () -> json("tick", tick, "frozen", wasFrozen, "paused", mc.isGamePaused));
-        } finally {
-            if (rate)
-                THREAD.cleanUp(() -> {
-                    mc.timer.ticksPerSecond = 20;
-                    frozen = wasFrozen;
-                });
-        }
+        return simulation.control(call);
     }
 }

@@ -14,17 +14,36 @@ const POLL: Duration = Duration::from_millis(250);
 /// How many files the game takes in one reload.
 const MOST: usize = 500;
 
-fn scan(dir: &Path, found: &mut HashMap<PathBuf, SystemTime>) {
+// Unix change time catches rewrites with a restored mtime without rereading textures every poll.
+#[cfg(unix)]
+type Stamp = (SystemTime, i64, i64, u64);
+#[cfg(not(unix))]
+type Stamp = (SystemTime, [u8; 32]);
+
+fn stamp(_path: &Path, meta: &fs::Metadata) -> std::io::Result<Stamp> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok((meta.modified()?, meta.ctime(), meta.ctime_nsec(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        use sha2::{Digest, Sha256};
+        Ok((meta.modified()?, Sha256::digest(fs::read(_path)?).into()))
+    }
+}
+
+fn scan(dir: &Path, found: &mut HashMap<PathBuf, Stamp>) {
     for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
         let path = entry.path();
         match entry.metadata() {
             Ok(meta) if meta.is_dir() => scan(&path, found),
-            Ok(meta) => {
-                if let Ok(time) = meta.modified() {
+            Ok(meta) if meta.is_file() => {
+                if let Ok(time) = stamp(&path, &meta) {
                     found.insert(path, time);
                 }
             }
-            Err(_) => {}
+            _ => {}
         }
     }
 }
@@ -90,6 +109,14 @@ fn apply(run: &Run, request: Reload) -> Result<Vec<Value>, Error> {
     Ok(vec![line])
 }
 
+fn changes<'a>(known: &'a HashMap<PathBuf, Stamp>, now: &'a HashMap<PathBuf, Stamp>) -> Vec<&'a PathBuf> {
+    now.iter()
+        .filter(|(path, time)| known.get(*path) != Some(*time))
+        .map(|(path, _)| path)
+        .chain(known.keys().filter(|path| !now.contains_key(*path)))
+        .collect()
+}
+
 pub fn watch(run: &Run, report: impl Fn(&Value) -> std::io::Result<()>) -> Result<(), Error> {
     if !run.check()? {
         return Err(run.not_running());
@@ -123,7 +150,7 @@ pub fn watch(run: &Run, report: impl Fn(&Value) -> std::io::Result<()>) -> Resul
             }
             now = next;
         }
-        let changed: Vec<&PathBuf> = now.iter().filter(|(path, time)| known.get(*path) != Some(*time)).map(|(path, _)| path).collect();
+        let changed = changes(&known, &now);
         let mut requests = batches(changed.iter().filter_map(|path| resources.iter().find_map(|root| path.strip_prefix(root).ok()).and_then(resource)));
         if changed.iter().any(|path| path.extension().is_some_and(|e| e == "java") && java.iter().any(|root| path.starts_with(root))) {
             requests.push(Reload { action: Some(ReloadAction::Java), ..Reload::default() });
@@ -142,6 +169,14 @@ pub fn watch(run: &Run, report: impl Fn(&Value) -> std::io::Result<()>) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deletion_is_reported_once() {
+        let file = PathBuf::from("Cargo.toml");
+        let known = HashMap::from([(file.clone(), stamp(&file, &fs::metadata(&file).unwrap()).unwrap())]);
+        assert_eq!(changes(&known, &HashMap::new()), vec![&file]);
+        assert!(changes(&known, &known).is_empty());
+    }
 
     #[test]
     fn paths_become_ids() {

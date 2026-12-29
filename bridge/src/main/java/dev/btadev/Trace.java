@@ -52,7 +52,8 @@ public final class Trace {
         }
 
         private boolean on() {
-            return active != null && active.recorders.get(this.thread) == this;
+            var capture = active;
+            return capture != null && capture.recorders.get(this.thread) == this;
         }
 
         public void startTick() {
@@ -130,21 +131,32 @@ public final class Trace {
     static void frame() {
         var capture = active;
         if (capture == null) return;
-        var recorder = capture.recorders.get("client");
+        var recorder = capture.recorders.get(World.side());
         recorder.endTick();
         recorder.startTick();
+    }
+
+    static void serverTick(boolean start) {
+        var capture = active;
+        if (capture == null) return;
+        var recorder = capture.recorders.get("server");
+        if (start) recorder.startTick();
+        else recorder.endTick();
     }
 
     public static void push(String name) {
         var capture = active;
         if (capture != null && World.onGameThread())
-            capture.recorders.get("client").push(name);
+            capture.recorders.get(World.side()).push(name);
     }
 
     public static void pop() {
         var capture = active;
-        if (capture != null && World.onGameThread())
-            capture.recorders.get("client").pop();
+        if (capture != null && World.onGameThread()) {
+            var recorder = capture.recorders.get(World.side());
+            // Debug.change() pops the section that began before our frame boundary.
+            if (recorder.open.size() > 1) recorder.pop();
+        }
     }
 
     static JsonObject start(Call call) {
@@ -152,7 +164,7 @@ public final class Trace {
             if (active != null) throw new Failure("busy", "a trace is already running, stop it first");
             Running next = new Running();
 
-            if (Router.hasClient()) next.recorders.put("client", new Recorder("client", EVENT_LIMIT / 2));
+            next.recorders.put(World.side(), new Recorder(World.side(), EVENT_LIMIT / 2));
             active = next;
         }
         JsonObject out = new JsonObject();
@@ -161,6 +173,7 @@ public final class Trace {
     }
 
     static JsonObject stop(Call call) throws IOException {
+        int top = call.args.integer("limit", 1, 200, 15);
         Running done;
         synchronized (Trace.class) {
             done = active;
@@ -171,7 +184,6 @@ public final class Trace {
         // Both threads must leave the pass they are in before their recordings are read.
         if (World.loaded()) World.THREAD.run(call, () -> true);
         if (Router.hasClient()) Router.clientThread().run(call, () -> true);
-        int top = call.args.integer("limit", 1, 200, 15);
         Path directory = Bridge.runDirectory().resolve("traces");
         Files.createDirectories(directory);
         Path file = directory.resolve("trace-" + System.currentTimeMillis() + ".json");

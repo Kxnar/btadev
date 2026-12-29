@@ -5,6 +5,9 @@
 //! gone in whatever way, the worker saves and stops the game. One from `btadev start` lives until the game ends or
 //! `btadev stop`. Each writes to `launch.json` how far it is, so that waiting for the game notices when it failed.
 
+#[path = "startup.rs"]
+mod startup;
+
 use crate::link::{self, Cancel, Error};
 use crate::os::{self, Family};
 use crate::request::*;
@@ -55,6 +58,7 @@ pub struct Options {
     /// Not tied to the process that started it.
     pub detached: bool,
     pub window: bool,
+    pub server: bool,
     pub size: Option<String>,
     pub terrain: Option<Ground>,
     pub seed: Option<i64>,
@@ -73,6 +77,9 @@ impl Options {
     }
 
     fn check(&self) -> Result<(), Error> {
+        if self.server && (self.window || self.size.is_some()) {
+            return Err(Error::new("bad_request", "a dedicated server has no window or framebuffer size"));
+        }
         if let Some(size) = &self.size {
             crate::pixels(size).map_err(|e| Error::new("bad_request", e))?;
         }
@@ -126,84 +133,57 @@ pub fn building(run: &Run, since: Option<SystemTime>) -> bool {
 
 /// Waits for a game that is running, starting or about to be started. A launch that fails ends the wait at once.
 pub fn wait_ready(run: &Run, request: &Request, cancel: &Cancel) -> Result<Value, Error> {
-    let deadline = Instant::now() + link::timeout(request)?;
-    let begun = milliseconds();
-    let mut idle: Option<Instant> = None;
-    let failed = |launch: Value| {
-        let state = launch["state"].as_str().unwrap_or("ended").to_string();
-        let mut detail = json!({"run": run.name, "log": log_file(run), "output": tail(&log_file(run))});
-        for (key, value) in launch.as_object().into_iter().flatten().filter(|(k, _)| !["pid", "begun", "ended", "detached"].contains(&k.as_str())) {
-            detail[key] = value.clone();
-        }
-        Error { code: "startup_failed".into(), message: format!("the launch {state} before the game was ready"), detail: Some(detail) }
-    };
-    let ended = || last(run).filter(|l| l["state"] != "building");
-    loop {
-        if cancel.is_cancelled() {
-            return Err(Error::new("cancelled", "cancelled"));
-        }
-        let left = deadline.saturating_duration_since(Instant::now());
-        let game = run.check()? && os::locked(&run.dir.join("lock"));
-        let live = launching(run);
-        if left.is_zero() {
-            if game || live || building(run, None) {
-                let detail = json!({"run": run.name, "state": if game { "starting" } else { "building" }, "log": log_file(run)});
-                return Err(Error { code: "timeout".into(), message: "the game is not ready yet and still starting. Wait again".into(), detail: Some(detail) });
-            }
-            return Err(run.not_running());
-        }
-        if game && os::connect(&run.socket()).is_ok() {
-            let mut request = request.clone();
-            request.set_timeout(Some((left.as_millis() as u64).max(1)));
-            let result = link::send(run, &request, cancel);
-            if live && result.as_ref().is_err_and(|e| matches!(e.code.as_str(), "connection_lost" | "not_running" | "stopping")) {
-                // The game went away. Its worker is about to say why.
-                until(LINGER, || !launching(run));
-                if let Some(launch) = ended() {
-                    return Err(failed(launch));
-                }
-            }
-            return result.map(|r| r.0);
-        }
-        if game || live {
-            idle = None;
-        } else {
-            let quiet = idle.get_or_insert_with(Instant::now).elapsed();
-            let launch = ended();
-            if let Some(launch) = launch.clone().filter(|l| l["ended"].as_u64().is_some_and(|ended| ended >= begun)) {
-                return Err(failed(launch));
-            }
-            let over = launch.filter(|l| l["state"] == "failed" && quiet > os::GRADLE_STARTS);
-            // Someone who names a deadline may know of a game that is only started later.
-            let nothing = quiet > IDLE && request.timeout_ms().is_none();
-            if over.is_some() || nothing {
-                if building(run, None) {
-                    idle = None;
-                } else if let Some(launch) = over {
-                    return Err(failed(launch));
-                } else {
-                    return Err(run.not_running());
-                }
-            }
-        }
-        sleep(POLL);
+    run.check()?;
+    startup::wait_ready(run, request, cancel)
+}
+
+fn failure_output(run: &Run, detail: &mut Value) {
+    let output = tail(&log_file(run));
+    if let Some(code) = game_exit(&output) {
+        detail["game_exit_code"] = code;
     }
+    if let Some(reason) = gradle_says(&output) {
+        detail["because"] = json!(reason);
+    }
+    detail["output"] = json!(output);
+}
+
+/// How the game itself ended, which Gradle tells only in words. Its own exit code is always 1 then.
+fn game_exit(output: &[String]) -> Option<Value> {
+    let (_, rest) = output.iter().rev().find_map(|line| line.split_once("finished with non-zero exit value "))?;
+    let code: String = rest.chars().take_while(|c| c.is_ascii_digit() || *c == '-').collect();
+    code.parse::<i64>().ok().map(|code| json!(code))
+}
+
+/// What Gradle gives as the reason, in one line.
+fn gradle_says(output: &[String]) -> Option<String> {
+    let start = output.iter().rposition(|line| line.starts_with("* What went wrong:"))? + 1;
+    let lines: Vec<&str> = output[start..].iter().take_while(|line| !line.starts_with("* ")).take(4).map(|line| line.trim().trim_start_matches("> ")).collect();
+    (!lines.is_empty()).then(|| lines.join(" "))
 }
 
 /// Saves and ends the game, and a launch that has not got that far.
 pub fn stop(run: &Run, request: &Request, cancel: &Cancel) -> Result<Value, Error> {
+    let deadline = Instant::now() + link::timeout(request)?;
     match link::send(run, request, cancel) {
         Ok((result, _)) => {
             // Gradle ends right after the game. A new launch would find it in the way until then.
-            until(LINGER, || !launching(run));
+            until(LINGER.min(deadline.saturating_duration_since(Instant::now())), || !launching(run));
             Ok(result)
+        }
+        Err(mut error) if matches!(error.code.as_str(), "connection_lost" | "timeout") && launching(run) => {
+            // The game may be stuck in its crash handler. Only its own worker can
+            // safely stop the process family. Leave manual Gradle runs alone.
+            os::ask_to_end(&launch_lock(run)).map_err(|e| Error::new("stop_failed", format!("the launch cannot be asked to end: {e}")))?;
+            error.message += ". The launch worker was asked to stop the game";
+            Err(error)
         }
         Err(error) if error.code == "not_running" => {
             if !launching(run) {
                 return Err(error);
             }
             os::ask_to_end(&launch_lock(run)).map_err(|e| Error::new("stop_failed", format!("the launch cannot be asked to end: {e}")))?;
-            let patience = request.timeout_ms().map_or(STOP_TIMEOUT, Duration::from_millis);
+            let patience = request.timeout_ms().map_or(STOP_TIMEOUT, |_| deadline.saturating_duration_since(Instant::now()));
             if !until(patience, || !launching(run)) {
                 return Err(Error::new("timeout", "the launch is still being stopped"));
             }
@@ -283,7 +263,7 @@ impl Launches {
         match action {
             LaunchAction::Start => {
                 let on = |flag: Option<bool>| flag == Some(true);
-                self.start(&run, &Options { size: args.size, terrain: args.terrain, seed: args.seed, fresh: on(args.fresh), ..Options::default() })
+                self.start(&run, &Options { server: on(args.server), size: args.size, terrain: args.terrain, seed: args.seed, fresh: on(args.fresh), ..Options::default() })
             }
             LaunchAction::Status => self.status(&run),
             LaunchAction::Select => {
@@ -292,6 +272,9 @@ impl Launches {
             }
             LaunchAction::Stop => {
                 let timeout = args.timeout_ms.map_or(STOP_TIMEOUT, Duration::from_millis);
+                if timeout.is_zero() || timeout > link::MAX_TIMEOUT {
+                    return Err(Error::new("bad_request", "the timeout must be between 1 ms and 1 hour"));
+                }
                 self.stop(&run, timeout, cancel)
             }
         }
@@ -348,7 +331,7 @@ impl Launches {
             }
             out["log"] = json!(log_file(run));
             if out["state"] == "failed" {
-                out["output"] = json!(tail(&log_file(run)));
+                failure_output(run, &mut out);
             }
         }
         if live.is_some_and(|l| l.stopping()) {
@@ -357,6 +340,14 @@ impl Launches {
             out["state"] = json!(if game { readiness(run) } else { "building" });
         } else if launch.is_none() {
             out["state"] = json!("not_running");
+        }
+        if matches!(out["state"].as_str(), Some("starting" | "failed" | "building")) {
+            let before = startup::Before::for_wait(run);
+            let (because, detail) = startup::diagnose(run, &before, out["state"] == "failed");
+            if let Some(because) = because {
+                out["because"] = json!(because);
+            }
+            out.as_object_mut().unwrap().extend(detail);
         }
         let others: Vec<Value> =
             self.all.lock().unwrap().iter().filter(|(name, l)| **name != run.name && !l.ended()).map(|(name, _)| json!(name)).collect();
@@ -452,6 +443,7 @@ fn spawn(run: &Run, options: &Options) -> Result<Launch, Error> {
     let mut command = Command::new(env::current_exe().map_err(failed)?);
     command
         .arg("launch-worker")
+        .env("BTADEV_LAUNCH_OWNER", std::process::id().to_string())
         .arg(script)
         .arg(json!(options).to_string())
         .current_dir(&run.root)
@@ -512,7 +504,7 @@ fn gradle(run: &Run, script: &Path, options: &Options, family: &Family) -> io::R
         .args(GRADLE)
         .arg("-I")
         .arg(script)
-        .arg("btadevClient")
+        .arg(if options.server { "btadevServer" } else { "btadevClient" })
         .current_dir(&run.root)
         .env("BTADEV_RUN", &run.name)
         .env("BTADEV_DIR", run.base())
@@ -604,8 +596,13 @@ pub fn work(run: &Run, script: &Path, options: &str) -> Result<(), Error> {
         return Ok(());
     }
     let options: Options = serde_json::from_str(options).map_err(|e| Error::new("bad_request", e.to_string()))?;
+    let before = startup::Before::now(run);
+    let begun = Instant::now();
     let begin = || -> Result<(File, Child, Family), Error> {
-        let lock = claim(run)?;
+        let lock = {
+            let _gate = run.cleanup_gate()?;
+            claim(run)?
+        };
         let family = Family::new().map_err(failed)?;
         let child = gradle(run, script, &options, &family).map_err(|e| Error::new("launch_failed", format!("{}: {e}", run.root.join(os::GRADLEW).display())))?;
         Ok((lock, child, family))
@@ -617,7 +614,8 @@ pub fn work(run: &Run, script: &Path, options: &str) -> Result<(), Error> {
             return Ok(());
         }
     };
-    let about = json!({"state": "building", "pid": std::process::id(), "begun": milliseconds(), "detached": options.detached});
+    let about = json!({"state": "building", "pid": std::process::id(), "begun": milliseconds(), "detached": options.detached,
+        "before": before, "owner_pid": env::var("BTADEV_LAUNCH_OWNER").ok(), "server": options.server});
     let _ = note(run, &about);
     say(&json!({"state": "building"}));
     let mut report = json!({});
@@ -630,6 +628,7 @@ pub fn work(run: &Run, script: &Path, options: &str) -> Result<(), Error> {
             break None;
         }
     };
+    report["lifetime_s"] = json!(begun.elapsed().as_secs());
     wind_down(run, &mut child, &family, &mut report);
     report["state"] = json!(match ended {
         None => "stopped",
@@ -657,9 +656,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn gradle_tells_how_the_game_ended() {
+        let output = |text: &str| text.lines().map(String::from).collect::<Vec<_>>();
+        let crashed = output("* What went wrong:\nExecution failed for task ':runClient'.\n> Process 'command 'java'' finished with non-zero exit value -1073741819\n* Try:\n> Run with --scan");
+        assert_eq!(game_exit(&crashed), Some(json!(-1073741819)));
+        assert_eq!(gradle_says(&crashed).unwrap(), "Execution failed for task ':runClient'. Process 'command 'java'' finished with non-zero exit value -1073741819");
+        assert_eq!((game_exit(&output("BUILD FAILED")), gradle_says(&output("BUILD FAILED"))), (None, None));
+    }
+
+    #[test]
     fn only_what_was_asked_for_reaches_gradle() {
         let environment = |o: Options| o.environment();
         assert!(environment(Options::default()).is_empty());
+        assert!(Options { server: true, size: Some("854x480".into()), ..Options::default() }.check().is_err());
+        assert!(Options { server: true, window: true, ..Options::default() }.check().is_err());
         assert_eq!(environment(Options { seed: Some(-3), ..Options::default() }), [("BTADEV_TERRAIN", "normal -3".to_string())]);
         assert_eq!(environment(Options { terrain: Some(Ground::Flat), fresh: true, ..Options::default() }), [("BTADEV_TERRAIN", "flat 0".into()), ("BTADEV_FRESH", "1".to_string())]);
         assert!(Options { size: Some("1280x720 --demo".into()), ..Options::default() }.check().is_err());

@@ -13,7 +13,7 @@ macro_rules! args {
         #[serde(deny_unknown_fields, default)]
         pub struct $name {
             $($(#[$fmeta])* #[serde(skip_serializing_if = "Option::is_none")] pub $field: Option<$ty>,)*
-            /// Deadline in milliseconds.
+            /// Game request deadline in milliseconds (1 to 3600000).
             #[serde(skip_serializing_if = "Option::is_none")]
             pub timeout_ms: Option<u64>,
         }
@@ -31,15 +31,15 @@ macro_rules! names {
 names!(StateTarget {
     Summary, Player, Block, Inventory, Entity, Events, Target, Environment, Region,
     #[serde(alias = "entities")] Nearby, Nbt,
-    Components, Registry, Tag, Recipe, Resource, Sounds, Performance, Logs,
+    Components, Registry, Tag, Recipe, Resource, Sounds, Performance, Logs, Navigation, Mining, Redstone, Menu, Options, Keys,
 });
 names!(Side { Server, Client });
 names!(Ground { Flat, Normal });
 names!(TreeView { Screen, Tooltip });
 names!(ActAction {
-    Look, Move, Use, Attack, Place, Interact, Key, Close, Click, Type, Hover, Drag, Scroll, Dig, Goto, Follow,
+    Look, Move, Use, Attack, Place, Interact, Key, Close, Click, Type, Hover, Drag, Scroll, Dig, Goto, Follow, SetOption, ResetOptions, BindKey, ResetKeys,
 });
-names!(WorldAction { Command, Teleport, Setblock, Give, Seed, Save, Reset, Stop });
+names!(WorldAction { Command, Teleport, Setblock, Give, Seed, Save, Reset, Stop, Events });
 names!(WaitFor { Ready, Ticks, Until, Screen, Block, Event, Sound, Pause, Step, Resume, TickRate, Frames });
 names!(ShotAction { Shot, Capture, Orbit, Pose, CameraReset, Hitboxes, ChunkBorders, Highlight, ClearHighlights });
 names!(RecordAction { Record, Start, Stop });
@@ -61,15 +61,17 @@ names!(Direction { Forward, Back, Left, Right, Jump, Sneak });
 names!(Face { Up, Down, North, South, East, West });
 
 args!(State {
-    /// Defaults to summary. BTA has one local world. Use registry to look up the block and item IDs
-    /// for this mod set. Events and sounds have cursors. Logs can be read after the game exits.
+    /// Defaults to summary. Use registry for block and item IDs, menu for open slots and container data,
+    /// navigation for a mob's path, mining for break progress estimates and redstone for per-face signals.
+    /// Options and keys list temporary settings and mappings. Events and sounds have cursors.
+    /// Logs read files even after exit and accept only level, contains, limit and after.
     target: StateTarget,
-    /// Block position for block, inventory, environment, nbt, the centre of nearby, or the first corner of region.
+    /// Block position for block, mining, redstone, inventory, environment, nbt, the centre of nearby, or the first corner of region.
     /// inventory without a position reads the player.
     pos: Pos,
     /// Opposite inclusive corner for region (at most 4096 blocks).
     to: Pos,
-    /// BTA runtime entity ID for entity or nbt.
+    /// BTA runtime entity ID for entity, navigation or nbt.
     #[serde(alias = "entity")]
     uuid: String,
     /// Dimension ID. Defaults to the player's dimension, or the overworld without a player.
@@ -81,25 +83,25 @@ args!(State {
     /// Entity type for nearby, such as minecraft:pig.
     #[serde(rename = "type")]
     entity_type: String,
-    /// Event types for events, separated by commas: screen, block, pickup, damage, death, chat.
+    /// Event types for events, separated by commas: screen, block, block_break, crafted, pickup, damage, death, chat, mod IDs.
     event: String,
     /// Registry for registry or tag, such as item or minecraft:item.
     registry: String,
-    /// Tag, recipe or resource file ID, or one registry entry. With sounds, only this one.
+    /// Tag, recipe or resource file ID, or one registry entry. With sounds, events, options or keys, only this one.
     id: String,
     /// Only registry entries in this namespace.
     namespace: String,
-    /// Menu slot for components, from tree. Omit to read the held item.
+    /// Menu slot for menu or components, from tree. Omit to read the held item.
     slot: i32,
-    /// Screen revision from tree. Required with slot.
+    /// Screen revision from tree. Required for components with slot, optional for menu.
     revision: i64,
     /// Cursor returned by an earlier call to events, sounds or logs. Returns only what came later.
     after: String,
-    /// Maximum number of events, sounds or entries.
+    /// Maximum number of events, sounds, path nodes or entries.
     limit: u32,
     /// Least severe log level for logs, info by default.
     level: Level,
-    /// Only log entries with this text.
+    /// Only log entries or key mappings with this text.
     contains: String,
 });
 
@@ -117,6 +119,8 @@ args!(Act {
     /// scroll: slot, widget, part or xy on the open screen, with its revision. type: text.
     /// goto: walk to pos around obstacles, with steps, jumps and short drops. follow: walk straight
     /// after an entity.
+    /// set_option: change option to value for this test. bind_key: give mapping another key. Both apply at once, are
+    /// never saved, and end with reset_options and reset_keys, for one or all, or when the world closes.
     action: ActAction,
     /// Block position.
     pos: Pos,
@@ -153,7 +157,14 @@ args!(Act {
     modifiers: Vec<String>,
     /// Two clicks in quick succession.
     double: bool,
+    /// Key to press. With bind_key the new one, none, or default.
     key: String,
+    /// Option ID from mc_state options, such as guiScale.
+    option: String,
+    /// New option value: a number, true or false, or a name.
+    value: Value,
+    /// Key mapping for bind_key and reset_keys, such as key.jump.
+    mapping: String,
     text: String,
     /// With type: replace what the text field holds instead of adding to it.
     replace: bool,
@@ -168,7 +179,7 @@ args!(Act {
 
 args!(World {
     /// Run BTA commands, teleport, set a block, give an item or seed the world random generator.
-    /// Save persists the test world. Reset replaces it including the player. Stop saves and exits.
+    /// Events selects optional event types to record. Save persists the test world. Reset replaces it including the player. Stop saves and exits.
     action: WorldAction,
     /// Command text, without a leading slash.
     command: String,
@@ -187,6 +198,8 @@ args!(World {
     count: u32,
     /// Any whole number from 0 to 2147483647.
     seed: u32,
+    /// With events, all of these to record from now on: game_event, projectile_hit. Empty for none, as at the start. Other types always are.
+    events: Vec<String>,
     dimension: String,
 });
 
@@ -208,7 +221,7 @@ args!(Wait {
     command: String,
     /// With until: the result to wait for, a number or a range such as 5.. or 1..3.
     result: String,
-    /// Event type: screen, block, pickup, damage, death, chat, or any. Several are separated by commas.
+    /// Event type: screen, block, block_break, crafted, pickup, damage, death, chat, mod IDs, or any. Several are separated by commas.
     event: String,
     /// Sound ID such as step.grass, whichever of its files is picked. Omit for any.
     sound: String,
@@ -232,8 +245,7 @@ args!(Shot {
     /// final (default) is the whole frame. world leaves out the HUD and screens. ui is only those,
     /// on a transparent background.
     stage: Stage,
-    /// With capture: advance the whole game by exactly 1/fps s between frames, however long each
-    /// takes to draw.
+    /// With capture: schedule simulation ticks at the selected frame rate.
     fixed: bool,
     /// Frames per second for fixed, 60 by default.
     fps: u32,
@@ -280,7 +292,7 @@ args!(Record {
     stage: Stage,
     /// Framebuffer pixels: x, y, width, height.
     crop: [u32; 4],
-    /// Advance the whole game by exactly 1/fps s between frames, so a slow frame does not show.
+    /// Schedule simulation ticks at the selected frame rate.
     fixed: bool,
     /// With fixed, seed the world random generator.
     seed: u32,
@@ -298,7 +310,7 @@ args!(Trace {
 });
 
 args!(Reload {
-    /// Edited data and recipes need a restart. Assets read the project's source
+    /// Reload supported recipe JSON with data. Registry edits require a restart. Assets read the project's source
     /// file and report when the new content is in use, with one reload for all of ids. Without an ID they take every file
     /// edited since the last reload. changed: java, data and assets, whatever was edited. java: compile edited sources and replace
     /// their classes, mixins included. mc_state says in java_reload whether the game's Java takes "any
@@ -315,13 +327,15 @@ args!(Reload {
 });
 
 args!(Launching {
-    /// start launches the project's client headlessly and returns at once, then use mc_wait ready. Starting a run
+    /// start launches the project's headless client or dedicated server and returns at once, then use mc_wait ready. Starting a run
     /// again that this server already started only reports it. status tells how far a run is and why a launch failed.
-    /// stop saves and ends a game that this server started. select makes the other tools use a run that is already there.
+    /// stop saves and ends a game that this MCP server started. timeout_ms applies only to stop. select makes the other tools use a run that is already there.
     action: LaunchAction,
     /// Run with a test world of its own: 1 to 24 letters, digits, - or _. By default the one in use. start and select
     /// make it the one that all other tools use.
     name: String,
+    /// With start, launch a dedicated BTA server instead of a client.
+    server: bool,
     /// Framebuffer size of a new client, such as 1280x720. 854x480 by default.
     size: String,
     /// What a new test world is made of: flat, the default, or normal.
@@ -332,16 +346,20 @@ args!(Launching {
     fresh: bool,
 });
 
-args!(Batch {
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Batch {
     /// Commands of the btadev command line, each without the word btadev, such as "setblock 0 7 2 minecraft:block/chest_planks_oak", or
     /// lines of a test file: expect PATH == VALUE, let NAME = PATH, fails CODE COMMAND, try COMMAND. {revision} and
     /// other {names} stand for values of earlier results. Also for test FILE..., sheet and diff.
-    commands: Vec<String>,
+    pub commands: Vec<String>,
     /// Continue after a step that failed.
-    keep_going: bool,
+    #[serde(default)]
+    pub keep_going: bool,
     /// Reset the test world first.
-    fresh: bool,
-});
+    #[serde(default)]
+    pub fresh: bool,
+}
 
 #[derive(Clone, Debug)]
 pub enum Request {
@@ -371,11 +389,11 @@ pub fn tools() -> Vec<(&'static str, &'static str, Value)> {
         value
     }
     vec![
-        ("mc_run", "Start this project's own Better than Adventure! client without a window, check on its startup, or stop it. Games started here also stop when this server ends. Others are left alone.", schema::<Launching>()),
-        ("mc_state", "Read the running game: readiness, player, blocks, inventories, entities, registries, tags, recipes, resources, sounds, frame and tick times, recent events and logs.", schema::<State>()),
+        ("mc_run", "Start a headless BTA client or dedicated server, check startup, or stop it. Games started here also stop when this server ends. Others are left alone.", schema::<Launching>()),
+        ("mc_state", "Read the running game: readiness, player, blocks, inventories, menus, entities, navigation, mining, redstone, options, keys, registries, tags, recipes, resources, sounds, frame and tick times, recent events and logs.", schema::<State>()),
         ("mc_tree", "List the open screen: menu type, slots, widgets, labels, bounds and the revision that screen actions need. Mods can also name what they draw themselves, on a screen or the HUD, as parts. Other custom drawing is only visible in mc_screenshot.", schema::<Tree>()),
-        ("mc_act", "Give the player real input: look, move, use, attack, place, interact, dig, keys, and mouse actions on the open screen. The reply says in changed whether the screen, slots, player or events changed.", schema::<Act>()),
-        ("mc_world", "Run BTA commands and set up the private test world, reset or save it, or stop the game.", schema::<World>()),
+        ("mc_act", "Give the player real input: look, move, use, attack, place, interact, dig, keys, and mouse actions on the open screen. Also set temporary options and key bindings.", schema::<Act>()),
+        ("mc_world", "Run BTA commands and set up the private test world, choose event types to record, reset or save it, or stop the game.", schema::<World>()),
         ("mc_wait", "Wait for a number of ticks or a condition in the game, or control simulation time: pause, step, resume, tick_rate.", schema::<Wait>()),
         ("mc_screenshot", "Capture the next completed game frame, or a sequence of frames, and control the debug camera and overlays.", schema::<Shot>()),
         ("mc_record", "Film the game to a video file.", schema::<Record>()),
@@ -430,6 +448,60 @@ impl Reload {
 }
 
 impl Request {
+    /// These operations are handled or rewritten before the bridge can check their arguments.
+    pub fn validate_local(&self) -> Result<(), String> {
+        let only = |allowed: &[&str]| {
+            let args = self.args();
+            for key in args.as_object().unwrap().keys() {
+                if !allowed.contains(&key.as_str()) {
+                    return Err(format!("unexpected argument {key} for this operation"));
+                }
+            }
+            Ok(())
+        };
+        match self {
+            Request::State(s) if s.target == Some(StateTarget::Logs) => {
+                only(&["target", "level", "contains", "limit", "after"])?;
+                if let Some(cursor) = &s.after
+                    && !cursor.split_once(':').is_some_and(|(id, offset)| id.parse::<u64>().is_ok() && offset.parse::<u64>().is_ok())
+                {
+                    return Err("expected a cursor from logs".into());
+                }
+                if s.limit == Some(0) {
+                    return Err("log limit must be positive".into());
+                }
+            }
+            Request::Reload(r) if r.action == Some(ReloadAction::Changed) => only(&["action", "timeout_ms"])?,
+            Request::Wait(_) if self.is_wait_ready() => only(&["for", "timeout_ms"])?,
+            Request::World(_) if self.is_stop() => only(&["action", "timeout_ms"])?,
+            Request::Shot(s) if s.out.is_some() => {
+                if s.action.unwrap_or(ShotAction::Shot) != ShotAction::Shot || s.out.as_ref().is_some_and(|v| v.trim().is_empty()) {
+                    return Err("out needs a file name and is only valid with shot".into());
+                }
+            }
+            Request::Record(r) if r.action == Some(RecordAction::Stop) => only(&["action", "timeout_ms"])?,
+            Request::Record(r) => {
+                if r.seconds.is_none() && r.action != Some(RecordAction::Start) {
+                    return Err("give seconds, or use start and stop".into());
+                }
+                if r.seconds.is_some_and(|v| !(0.05..=3600.0).contains(&v)) {
+                    return Err("seconds must be between 0.05 and 3600".into());
+                }
+                if r.fps.is_some_and(|v| !(1..=240).contains(&v)) {
+                    return Err("fps must be between 1 and 240".into());
+                }
+                if r.seed.is_some_and(|v| r.fixed != Some(true) || v > i32::MAX as u32) {
+                    return Err("seed requires fixed and must be between 0 and 2147483647".into());
+                }
+                if r.crop.is_some_and(|[_, _, w, h]| w == 0 || h == 0) {
+                    return Err("crop width and height must be positive".into());
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     pub fn tool(&self) -> &'static str {
         match self {
             Request::State(_) => "mc_state",

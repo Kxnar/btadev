@@ -95,7 +95,9 @@ public final class Args {
 
     public long revision() {
         if (!this.has("revision")) throw Failure.badRequest("screen actions need the revision returned by tree");
-        return (long) number("revision", this.require("revision"), 0, 1L << 53);
+        double revision = number("revision", this.require("revision"), 0, 1L << 53);
+        if (revision != Math.rint(revision)) throw Failure.badRequest("revision must be a whole number");
+        return (long) revision;
     }
 
     private JsonArray array(String key, int size) {

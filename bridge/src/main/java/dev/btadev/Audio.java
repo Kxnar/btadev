@@ -12,7 +12,7 @@ import org.lwjgl.openal.ALC10;
 import org.lwjgl.openal.SOFTLoopback;
 
 /**
- * The sound of a hidden game. OpenAL mixes it into memory instead of a loudspeaker, by the system clock. Mixing
+ * The sound of a hidden game. OpenAL mixes it into memory instead of a loudspeaker, on the capture clock. Mixing
  * goes on while nobody records, because sounds only end that way.
  */
 public final class Audio {
@@ -77,7 +77,7 @@ public final class Audio {
     public static synchronized void begin(long handle) {
         candidate = 0;
         device = handle;
-        origin = System.nanoTime();
+        origin = CaptureClock.now();
         mixed = 0;
         if (pump == null) pump = GameThread.start("btadev sound", Audio::pump);
     }
@@ -102,9 +102,22 @@ public final class Audio {
         }
     }
 
+    /** Align the first fixed sample to the recording boundary, independent of the pump cadence. */
+    static synchronized long hold() {
+        long start = CaptureClock.hold();
+        mix();
+        origin = start;
+        mixed = 0;
+        return start;
+    }
+
     private static synchronized void mix() {
         if (device == 0) return;
-        long now = System.nanoTime();
+        long now = CaptureClock.now();
+        // Rebase by whole seconds to keep the sample phase and avoid long-session overflow.
+        long seconds = mixed / RATE;
+        origin += seconds * 1_000_000_000L;
+        mixed -= seconds * RATE;
         long due = (now - origin) * RATE / 1_000_000_000 - mixed;
         if (due > GAP || due < 0) {
             origin = now;
@@ -156,7 +169,7 @@ public final class Audio {
                 long at = Math.floorDiv((chunk.time - start) * RATE, 1_000_000_000L);
                 int length = chunk.pcm.length / FRAME;
                 // Rounding is no gap.
-                if (Math.abs(at - this.sent) < RATE / 1000) at = this.sent;
+                if (this.sent > 0 && Math.abs(at - this.sent) < RATE / 1000) at = this.sent;
                 if (at + length <= this.sent) continue;
                 int cut = (int) Math.max(0, this.sent - at);
                 for (long silence = at - this.sent; silence > 0; silence -= CHUNK)
@@ -171,7 +184,7 @@ public final class Audio {
         void finish(Reply reply, long start, long end) throws IOException {
             long patience = System.nanoTime() + 1_000_000_000L;
             // Mixing stops at the last whole sample, which is up to one short of a clock that is held.
-            while (until() + 1_000_000_000L / RATE + 1 < end && System.nanoTime() < patience)
+            while (until() < end - 1_000_000_000L / RATE - 1 && System.nanoTime() < patience)
                 LockSupport.parkNanos(5_000_000);
             this.send(reply, start);
         }

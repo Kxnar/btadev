@@ -1,7 +1,7 @@
 package dev.btadev.mixin;
 
 import dev.btadev.Bridge;
-import dev.btadev.World;
+import dev.btadev.ClientWorld;
 import net.minecraft.client.Minecraft;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.*;
@@ -28,16 +28,21 @@ abstract class GameMixin {
             method = "run",
             at = @At(value = "INVOKE", target = "Lnet/minecraft/client/render/window/GameWindow;update()V"))
     private void btadev$frame(CallbackInfo ci) {
-        if (Bridge.ACTIVE) World.frame((Minecraft) (Object) this);
+        if (Bridge.ACTIVE) ClientWorld.frame((Minecraft) (Object) this);
+    }
+
+    @Inject(method = "run", at = @At("RETURN"))
+    private void btadev$exit(CallbackInfo ci) {
+        if (Bridge.ACTIVE && ((Minecraft) (Object) this).hasCrashed) System.exit(1);
     }
 
     @Inject(method = "runTick", at = @At("HEAD"), cancellable = true)
     private void btadev$before(CallbackInfo ci) {
-        if (Bridge.ACTIVE && !World.beforeTick()) ci.cancel();
+        if (Bridge.ACTIVE && !ClientWorld.beforeTick()) ci.cancel();
     }
 
     @Inject(method = "runTick", at = @At("RETURN"))
     private void btadev$after(CallbackInfo ci) {
-        if (Bridge.ACTIVE) World.afterTick();
+        if (Bridge.ACTIVE) ClientWorld.afterTick();
     }
 }

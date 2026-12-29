@@ -16,15 +16,15 @@ use std::time::{Duration, Instant, SystemTime};
 const READ_LIMIT: u64 = 8 << 20;
 const TEXT_LIMIT: usize = 4000;
 
-struct Entry {
-    time: String,
-    thread: String,
-    level: Level,
-    text: String,
+pub(crate) struct Entry {
+    pub(crate) time: String,
+    pub(crate) thread: String,
+    pub(crate) level: Level,
+    pub(crate) text: String,
 }
 
 /// `[12:34:56] [Render thread/INFO] (Minecraft) text`. Anything else continues the entry before it.
-fn parse(line: &str) -> Option<Entry> {
+pub(crate) fn parse(line: &str) -> Option<Entry> {
     let rest = line.strip_prefix('[')?;
     let (time, rest) = rest.split_once("] [")?;
     if !time.starts_with(|c: char| c.is_ascii_digit()) {
@@ -59,7 +59,7 @@ fn entries(text: &str) -> Vec<Entry> {
     out
 }
 
-fn shorten(text: &str) -> String {
+pub(crate) fn shorten(text: &str) -> String {
     if text.len() <= TEXT_LIMIT {
         return text.into();
     }
@@ -76,12 +76,12 @@ fn describe(entry: &Entry) -> Value {
     out
 }
 
-fn modified(path: &Path) -> Option<SystemTime> {
+pub(crate) fn modified(path: &Path) -> Option<SystemTime> {
     path.metadata().and_then(|m| m.modified()).ok()
 }
 
 /// The directory of whichever side ran last.
-fn game(run: &Run) -> Option<PathBuf> {
+pub(crate) fn game(run: &Run) -> Option<PathBuf> {
     ["client", "server"].into_iter().map(|side| run.dir.join(side)).filter(|dir| dir.join("logs/latest.log").is_file()).max_by_key(|dir| modified(&dir.join("logs/latest.log")))
 }
 
@@ -89,13 +89,14 @@ fn game(run: &Run) -> Option<PathBuf> {
 /// it is another start that has no log yet. Windows gives a new log the creation time of the one it replaces.
 fn started(game: &Path, log: &File) -> Option<SystemTime> {
     let log = log.metadata().ok()?;
-    let (created, written) = (log.created().ok()?, log.modified().ok()?);
+    let written = log.modified().ok()?;
+    let created = log.created().ok();
     let launched = game.parent().and_then(|run| modified(&run.join("resources"))).filter(|time| *time <= written);
-    Some(launched.map_or(created, |time| time.max(created)))
+    Some(launched.max(created).unwrap_or(written))
 }
 
 /// A crash report no older than the log, which is about the run the log describes.
-fn crash(game: &Path, log: &File) -> Option<Value> {
+pub(crate) fn crash(game: &Path, log: &File) -> Option<Value> {
     let started = started(game, log)?;
     let files = |dir: PathBuf| fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path());
     let reports = files(game.join("crash-reports")).filter(|p| p.extension().is_some_and(|e| e == "txt"));
@@ -105,7 +106,9 @@ fn crash(game: &Path, log: &File) -> Option<Value> {
     if modified(&newest)? < started {
         return None;
     }
-    let text = String::from_utf8_lossy(&fs::read(&newest).ok()?).into_owned();
+    let mut bytes = vec![];
+    File::open(&newest).ok()?.take(64 << 10).read_to_end(&mut bytes).ok()?;
+    let text = String::from_utf8_lossy(&bytes).replace("\r\n", "\n");
     // The part up to the first section holds the description and the stack trace.
     let head = text.split("\n\nA detailed walkthrough").next().unwrap_or(&text);
     Some(json!({"file": newest, "text": shorten(head)}))
@@ -156,7 +159,7 @@ pub fn read(run: &Run, args: &State) -> Result<Value, Error> {
 }
 
 /// The root cause in a stack trace: what the last exception says.
-fn cause(text: &str) -> Option<&str> {
+pub(crate) fn cause(text: &str) -> Option<&str> {
     text.lines().filter_map(|line| line.trim_start().strip_prefix("Caused by: ")).last().or_else(|| {
         // Without one, the exception is on the line above its first frame.
         let lines: Vec<&str> = text.lines().collect();
@@ -168,7 +171,7 @@ fn cause(text: &str) -> Option<&str> {
 const RELOADED: &str = "Java reload replaced ";
 
 /// The exception in a crash report, or what Java says about its own crash.
-fn exception(report: &str) -> Option<&str> {
+pub(crate) fn exception(report: &str) -> Option<&str> {
     let mut lines = report.lines();
     if report.starts_with('#') {
         return report.lines().map(|l| l.trim_start_matches('#').trim()).find(|l| ["SIG", "EXCEPTION_", "Error"].iter().any(|sign| l.contains(sign)));
@@ -179,18 +182,25 @@ fn exception(report: &str) -> Option<&str> {
 
 /// Seconds of the day in a log entry's time.
 fn seconds(time: &str) -> Option<i64> {
-    time.split([':', '.']).take(3).try_fold(0, |sum, part| Some(sum * 60 + part.parse::<i64>().ok()?))
+    time.split([':', '.']).take(3).try_fold(0, |sum, part| Some(sum * 60 + part.parse::<u8>().ok()? as i64))
 }
 
 /// A crash that explains why the game does not answer, unless someone has started another since.
 fn crashed(run: &Run, error: &Error) -> Option<Error> {
     let gone = || !os::locked(&run.dir.join("lock"));
-    let mut patience = Instant::now() + Duration::from_secs(if error.code == "connection_lost" { 5 } else { 0 });
-    let (report, log) = loop {
+    let mut patience = Instant::now() + Duration::from_millis(if error.code == "connection_lost" { 250 } else { 0 });
+    let (file, exception, log) = loop {
         let args = State { limit: Some(u32::MAX), ..State::default() };
-        let mut log = read(run, &args).ok()?;
-        if let Some(report) = log.get_mut("crash_report") {
-            break (report.take(), log);
+        let log = read(run, &args).ok()?;
+        if let Some(report) = log.get("crash_report") {
+            break (Some(PathBuf::from(report["file"].as_str()?)), exception(report["text"].as_str()?).unwrap_or("see the report").to_owned(), log);
+        }
+        // BTA 8.0.1 can log its exception and open a popup without writing a report.
+        if let Some(entry) = log["entries"].as_array()?.iter().rev().find(|e| {
+            e["level"] == "error" && e["text"].as_str().is_some_and(|text| text.lines().next() == Some("Minecraft has crashed!"))
+        }) {
+            let exception = entry["cause"].as_str().or_else(|| entry["text"].as_str()?.lines().nth(1)).unwrap_or("see the game log");
+            break (None, shorten(exception), log);
         }
         if gone() {
             // The report is written before the process ends.
@@ -201,16 +211,20 @@ fn crashed(run: &Run, error: &Error) -> Option<Error> {
         }
         sleep(Duration::from_millis(100));
     };
-    let file = PathBuf::from(report["file"].as_str()?);
-    let time = modified(&file)?;
+    let game_log = Path::new(log["file"].as_str()?);
+    let time = modified(file.as_deref().unwrap_or(game_log))?;
+    if modified(&run.dir.join("resources")).is_some_and(|prepared| prepared > time) {
+        return None;
+    }
     let next = lifecycle::last(run).and_then(|l| l["begun"].as_u64()).map(|ms| SystemTime::UNIX_EPOCH + Duration::from_millis(ms));
     if gone() && (next.is_some_and(|begun| begun > time) || lifecycle::building(run, Some(time))) {
         return None;
     }
-    let text = report["text"].as_str()?;
-    let exception = exception(text).unwrap_or("see the report");
     let mut message = format!("the game crashed: {exception}");
-    let mut detail = json!({"crash_report": file, "exception": exception});
+    let mut detail = json!({"game_log": game_log, "exception": exception});
+    if let Some(file) = file {
+        detail["crash_report"] = json!(file);
+    }
     let entries = log["entries"].as_array()?;
     if let Some(reload) = entries.iter().rfind(|e| e["text"].as_str().is_some_and(|t| t.contains(RELOADED))) {
         let what = reload["text"].as_str().and_then(|t| t.split_once(RELOADED)).map(|(_, names)| names).unwrap_or_default();
@@ -224,14 +238,13 @@ fn crashed(run: &Run, error: &Error) -> Option<Error> {
 
 /// Adds what only the files on disk tell: that the game crashed, or why a world did not load.
 pub fn explain(run: &Run, mut error: Error) -> Error {
-    if ["not_running", "connection_lost", "not_ready", "world_closed", "startup_failed"].contains(&error.code.as_str()) {
+    // A startup wait has already selected the right generation of logs.
+    if error.detail.as_ref().is_some_and(|d| d.get("last_game").is_some() || d.get("game_log").is_some()) {
+        return error;
+    }
+    if ["not_running", "connection_lost", "not_ready", "world_closed", "timeout"].contains(&error.code.as_str()) {
         if let Some(crash) = crashed(run, &error) {
-            if error.code != "startup_failed" {
-                return crash;
-            }
-            // The launch says more, and keeps its own code.
-            error.message += &format!(", because {}", crash.message);
-            error.detail.get_or_insert(json!({}))["crash_report"] = crash.detail.unwrap_or_default()["crash_report"].take();
+            return crash;
         } else if error.code == "not_running" && (lifecycle::launching(run) || lifecycle::building(run, None)) {
             error.message = "the game is still being built or started. `btadev wait ready` waits for it and says if that fails".into();
         }

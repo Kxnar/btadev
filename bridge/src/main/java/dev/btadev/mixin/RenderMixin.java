@@ -18,7 +18,12 @@ abstract class RenderMixin {
         if (Frames.idle()) {
             java.util.concurrent.locks.LockSupport.parkNanos(20_000_000);
             ci.cancel();
-        }
+        } else if (dev.btadev.Bridge.ACTIVE) Frames.beginDraw();
+    }
+
+    @Inject(method = "updateCameraAndRender", at = @At("RETURN"))
+    private void btadev$drawn(CallbackInfo ci) {
+        if (dev.btadev.Bridge.ACTIVE) Frames.endDraw();
     }
 
     @Inject(
@@ -27,6 +32,9 @@ abstract class RenderMixin {
             cancellable = true)
     private void btadev$hud(CallbackInfo ci) {
         Frames.beforeHud();
-        if (Frames.worldOnly()) ci.cancel();
+        if (Frames.worldOnly()) {
+            Frames.endDraw();
+            ci.cancel();
+        }
     }
 }

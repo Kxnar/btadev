@@ -40,17 +40,17 @@ Then:
   btadev shot --out chest.png
   btadev stop
 
-Input reports whether anything changed. Also worth knowing:
+Read the resulting state to verify an action. Also worth knowing:
   btadev batch           several commands in one call, which is much faster
   btadev test FILE...    checks that can be repeated, as files of commands and expectations
-  btadev reload          apply whatever you edited to the running game, or btadev watch
+  btadev reload          apply supported Java, recipe and asset edits, or btadev watch
   btadev wait until ...  wait for any condition a BTA command can test
   btadev logs            the game's log and crash report
 $BTADEV_HOME/GUIDE.md has the rest.
 
 BTADEV_DIR, BTADEV_RUN and BTADEV_PROJECT select the run. They must match the game's.")]
 pub struct Cli {
-    /// How long the command may take, such as 500ms, 5s or 2m. To hold an input for a time, use --ticks
+    /// Game request timeout, such as 500ms, 5s or 2m. To hold an input for a time, use --ticks
     #[arg(long, global = true, value_parser = duration)]
     timeout: Option<u64>,
     #[command(subcommand)]
@@ -58,6 +58,7 @@ pub struct Cli {
 }
 
 #[derive(Args, Clone, Copy)]
+#[group(skip)]
 struct Block {
     x: i32,
     y: i32,
@@ -94,13 +95,13 @@ impl Picture {
 struct Filming {
     /// File ending in .mp4 or .webm. By default a new one in the run directory
     out: Option<String>,
-    /// How long to film
+    /// How long to film in seconds (0.05 to 3600)
     #[arg(long)]
     seconds: Option<f32>,
     /// Frames per second, 60 by default
     #[arg(long)]
     fps: Option<u32>,
-    /// Advance the game by exactly one frame's time per frame, however long it takes to draw
+    /// Schedule simulation ticks at the selected frame rate
     #[arg(long)]
     fixed: bool,
     /// With --fixed, seed the world random generator
@@ -160,9 +161,16 @@ enum Verb {
         #[command(subcommand)]
         what: Option<What>,
     },
-    /// Recent screen changes, block changes, pickups, damage, deaths and messages. For sounds see state sounds
+    /// Recent screen changes, block changes and breaks, crafting, pickups, damage, deaths, messages and mods' own events. For sounds see state sounds
+    #[command(args_conflicts_with_subcommands = true)]
     Events {
-        /// Only these types: screen, block, pickup, damage, death or chat. Several are separated by commas
+        #[command(subcommand)]
+        what: Option<EventsVerb>,
+        /// Only this type, such as block_break or example:machine_finished
+        #[arg(long = "type")]
+        kind: Option<String>,
+        /// Filter by one or more comma-separated event types
+        #[arg(conflicts_with = "kind")]
         event: Option<String>,
         /// Only events after this cursor
         #[arg(long)]
@@ -366,9 +374,9 @@ enum Verb {
         #[arg(long)]
         sprint: bool,
     },
-    /// Run a BTA command: command "time set day". One that finds nothing to do succeeds with changed false
+    /// Run a BTA command: command "time set day". Check the resulting state separately
     Command {
-        /// Also find commands that a mod registers on the client. Goes before the command
+        /// Select the local client dispatcher. Goes before the command
         #[arg(long)]
         client: bool,
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
@@ -406,12 +414,14 @@ enum Verb {
     Save,
     /// Delete the test world, with everything in it and the player's items, and start a new one in the same game
     Reset,
-    /// Start this project's client in the background, without a window or sound. Then use wait ready, which also tells
-    /// at once if the launch fails
+    /// Start a headless client or use --server for a dedicated server. Use wait ready to check startup
     Start {
-        /// Return only when the player can act, or when the launch failed. A first build can take minutes
+        /// Return only when the game is ready, or when the launch failed. A first build can take minutes
         #[arg(long)]
         wait: bool,
+        /// Start a dedicated BTA server without a client
+        #[arg(long, conflicts_with_all = ["window", "size"])]
+        server: bool,
         /// Show the window
         #[arg(long)]
         window: bool,
@@ -460,7 +470,7 @@ enum Verb {
         /// How many
         #[arg(long, default_value_t = 60)]
         frames: u32,
-        /// Advance the game by exactly one frame's time per frame, however long it takes to draw
+        /// Schedule simulation ticks at the selected frame rate
         #[arg(long)]
         fixed: bool,
         /// Frames per second for --fixed, 60 by default
@@ -596,7 +606,7 @@ enum Verb {
         #[arg(long)]
         seconds: Option<f32>,
     },
-    /// Apply edited Java and client assets. Report when a restart is needed
+    /// Apply edited Java, recipes and client assets. Report when a restart is needed
     Reload {
         #[command(subcommand)]
         what: Option<Files>,
@@ -609,6 +619,26 @@ enum Verb {
         #[arg(requires = "value")]
         id: Option<String>,
         value: Option<String>,
+    },
+    /// Change a client option for this test: option list, option guiScale 2, option reset [ID]
+    #[command(name = "option", args_conflicts_with_subcommands = true, arg_required_else_help = true)]
+    ClientOption {
+        #[command(subcommand)]
+        what: Option<OptionVerb>,
+        #[arg(requires = "value")]
+        id: Option<String>,
+        /// A number, on or off, or a name from the list
+        value: Option<String>,
+    },
+    /// Change a key mapping for this test: bind list, bind key.jump g, bind key.jump none, bind reset [MAPPING]
+    #[command(args_conflicts_with_subcommands = true, arg_required_else_help = true)]
+    Bind {
+        #[command(subcommand)]
+        what: Option<BindVerb>,
+        #[arg(requires = "key")]
+        mapping: Option<String>,
+        /// A key such as g, f7 or mouse.middle, none, or default
+        key: Option<String>,
     },
     /// Serve the same operations as MCP tools over stdio
     Mcp,
@@ -626,7 +656,10 @@ enum What {
         pos: MaybeBlock,
     },
     /// One entity, by the runtime ID from nearby
-    Entity { uuid: String },
+    Entity {
+        #[arg(value_name = "ENTITY_ID")]
+        uuid: String,
+    },
     /// What the crosshair is on
     Target,
     /// Biome, light, weather, redstone power and chunk status
@@ -651,12 +684,36 @@ enum What {
         #[arg(long)]
         limit: Option<u32>,
     },
-    /// Block entity data: nbt X Y Z, or nbt ENTITY_ID
-    Nbt { at: Vec<String> },
+    /// Inspect a mob's current path
+    Navigation {
+        #[arg(value_name = "ENTITY_ID")]
+        uuid: String,
+        /// Path nodes to list, 100 by default
+        #[arg(long)]
+        limit: Option<u32>,
+    },
+    /// How fast the player would break a block with the held item, or why they cannot
+    Mining(Block),
+    /// Inspect redstone signals on each face of a block
+    Redstone(Block),
+    /// Read block entity NBT with nbt X Y Z or entity NBT with nbt entity ID (also nbt ID)
+    Nbt {
+        #[arg(required = true, num_args = 1..=3, value_name = "TARGET")]
+        at: Vec<String>,
+    },
     /// Item NBT: components hand, or components slot N --revision R
     Components {
         at: Vec<String>,
         /// From tree. Needed with a slot
+        #[arg(long)]
+        revision: Option<i64>,
+    },
+    /// The open container: its type, stacks and synchronized integers
+    Menu {
+        /// Only this slot, with item details
+        #[arg(long)]
+        slot: Option<i32>,
+        /// Refuse if the screen changed since this tree
         #[arg(long)]
         revision: Option<i64>,
     },
@@ -667,7 +724,7 @@ enum What {
         /// Only entries of this mod
         #[arg(long)]
         namespace: Option<String>,
-        /// At most this many, 100 by default
+        /// At most this many, 1000 by default
         #[arg(long)]
         limit: Option<u32>,
     },
@@ -675,7 +732,7 @@ enum What {
     Tag {
         registry: String,
         id: String,
-        /// At most this many, 100 by default
+        /// At most this many, 1000 by default
         #[arg(long)]
         limit: Option<u32>,
     },
@@ -683,7 +740,7 @@ enum What {
     Recipe { id: String },
     /// Read a resource such as example:textures/block/lamp.png
     Resource { id: String },
-    /// What is playing and what played recently, also in a silent game
+    /// Recent sound requests and playback information when available
     Sounds {
         /// Only this one, such as step.grass
         id: Option<String>,
@@ -694,8 +751,18 @@ enum What {
         #[arg(long)]
         limit: Option<u32>,
     },
-    /// Frame, CPU and GPU times and tick times
+    /// Frame and tick timings
     Performance,
+    /// Client options that can be changed for a test, or one of them
+    Options { id: Option<String> },
+    /// Key mappings of the game and its mods, with conflicts, or one of them
+    Keys {
+        #[arg(conflicts_with = "contains")]
+        id: Option<String>,
+        /// Only those with this text
+        #[arg(long)]
+        contains: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -708,7 +775,7 @@ enum Until {
     Ticks { ticks: u32 },
     /// Until a command succeeds: wait until "if block 0 7 2 minecraft:block/glowstone" --ticks 100
     Until {
-        /// Tried every tick. One that starts with if or unless goes to /execute
+        /// Tried every tick. Use a BTA command or an if/unless condition
         #[arg(required = true, num_args = 1..)]
         command: Vec<String>,
         /// Wait until its result is this number or in this range, such as 5.. or 1..3
@@ -732,7 +799,7 @@ enum Until {
     },
     /// This many more frames. Returns how long they took
     Frames { frames: u32 },
-    /// The next event: screen, block, pickup, damage, death, chat or any. Several are separated by commas
+    /// The next event, such as block_break, crafted, a mod event ID or any. Several are separated by commas
     Event {
         event: Option<String>,
         /// Events kept since this cursor count too
@@ -745,6 +812,15 @@ enum Until {
         /// Sounds kept since this cursor count too
         #[arg(long)]
         after: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum EventsVerb {
+    /// Also record these types from now on: game_event, projectile_hit, or none. Off by default, since there can be many
+    Record {
+        #[arg(required = true, value_name = "TYPE")]
+        kinds: Vec<String>,
     },
 }
 
@@ -839,7 +915,7 @@ enum Files {
         #[arg(long)]
         pack: Option<String>,
     },
-    /// Check for changed data files. BTA recipes and registries require a restart
+    /// Reload supported recipe JSON files. Registry changes require a restart
     Data {
         ids: Vec<String>,
         /// Bundled packs need a restart on BTA
@@ -854,6 +930,22 @@ enum TweakVerb {
     List,
     /// Put one value back, or all
     Reset { id: Option<String> },
+}
+
+#[derive(Subcommand)]
+enum OptionVerb {
+    /// The same as state options
+    List,
+    /// Return to what it was before, for one or all
+    Reset { id: Option<String> },
+}
+
+#[derive(Subcommand)]
+enum BindVerb {
+    /// The same as state keys
+    List,
+    /// Return to what it was before, for one or all
+    Reset { mapping: Option<String> },
 }
 
 fn name<T: DeserializeOwned>(text: &str) -> Result<T, String> {
@@ -918,6 +1010,11 @@ impl std::str::FromStr for Coordinate {
         let value = if exact { text.parse().ok().filter(|n: &f64| n.is_finite()) } else { text.parse::<i32>().ok().map(f64::from) };
         value.map(|value| Coordinate { value, exact }).ok_or_else(|| "expected a number".into())
     }
+}
+
+/// 40 and true are values of their own. Anything else is text.
+fn plain(text: String) -> Value {
+    serde_json::from_str(&text).ok().filter(|v: &Value| v.is_number() || v.is_boolean()).unwrap_or(json!(text))
 }
 
 fn usage(message: impl Into<String>) -> Error {
@@ -998,6 +1095,10 @@ fn record(action: RecordAction, filming: Filming) -> Request {
     Request::Record(Record { action: Some(action), out: filming.out, seconds: filming.seconds, fps: filming.fps, stage, crop, fixed, seed: filming.seed, sound: filming.no_sound.then_some(false), timeout_ms: None })
 }
 
+fn events(id: Option<String>, after: Option<String>, limit: Option<u32>) -> Request {
+    Request::State(State { target: Some(StateTarget::Events), id, after, limit, ..State::default() })
+}
+
 fn state(what: Option<What>, side: Option<Side>, dimension: Option<String>) -> Result<Request, Error> {
     let mut s = State { side, dimension, ..State::default() };
     s.target = Some(match what {
@@ -1005,6 +1106,14 @@ fn state(what: Option<What>, side: Option<Side>, dimension: Option<String>) -> R
         Some(What::Player) => StateTarget::Player,
         Some(What::Target) => StateTarget::Target,
         Some(What::Performance) => StateTarget::Performance,
+        Some(What::Options { id }) => {
+            s.id = id;
+            StateTarget::Options
+        }
+        Some(What::Keys { id, contains }) => {
+            (s.id, s.contains) = (id, contains);
+            StateTarget::Keys
+        }
         Some(What::Sounds { id, after, limit }) => {
             (s.id, s.after, s.limit) = (id, after, limit);
             StateTarget::Sounds
@@ -1035,14 +1144,28 @@ fn state(what: Option<What>, side: Option<Side>, dimension: Option<String>) -> R
             s.pos = at.and_then(|p| p.try_into().ok());
             StateTarget::Nearby
         }
+        Some(What::Navigation { uuid, limit }) => {
+            (s.uuid, s.limit) = (Some(uuid), limit);
+            StateTarget::Navigation
+        }
+        Some(What::Mining(pos)) => {
+            s.pos = Some(pos.into());
+            StateTarget::Mining
+        }
+        Some(What::Redstone(pos)) => {
+            s.pos = Some(pos.into());
+            StateTarget::Redstone
+        }
         Some(What::Nbt { at }) => {
-            if let [kind, uuid] = &at[..]
+            if let [id] = &at[..] && id.parse::<i32>().is_ok() {
+                s.uuid = Some(id.clone());
+            } else if let [kind, uuid] = &at[..]
                 && kind == "entity"
             {
                 s.uuid = Some(uuid.clone());
             } else {
                 let pos: Result<Vec<i32>, _> = at.iter().map(|w| w.parse()).collect();
-                s.pos = Some(pos.ok().and_then(|p| p.try_into().ok()).ok_or_else(|| usage("expected nbt X Y Z or nbt ENTITY_ID"))?);
+                s.pos = Some(pos.ok().and_then(|p| p.try_into().ok()).ok_or_else(|| usage("expected nbt X Y Z or nbt entity ID"))?);
             }
             StateTarget::Nbt
         }
@@ -1054,6 +1177,10 @@ fn state(what: Option<What>, side: Option<Side>, dimension: Option<String>) -> R
             }
             s.revision = revision;
             StateTarget::Components
+        }
+        Some(What::Menu { slot, revision }) => {
+            (s.slot, s.revision) = (slot, revision);
+            StateTarget::Menu
         }
         Some(What::Registry { registry, id, namespace, limit }) => {
             (s.registry, s.id, s.namespace, s.limit) = (Some(registry), id, namespace, limit);
@@ -1078,6 +1205,12 @@ fn state(what: Option<What>, side: Option<Side>, dimension: Option<String>) -> R
 fn to_request(verb: Verb) -> Result<Request, Error> {
     Ok(match verb {
         Verb::State { what, side, dimension } => state(what, side, dimension)?,
+        Verb::Events { what: Some(EventsVerb::Record { kinds }), .. } => {
+            // Naming none beside others is a mistake that the game refuses.
+            let kinds = if kinds == ["none"] { vec![] } else { kinds };
+            world(WorldAction::Events, |w| w.events = Some(kinds))
+        }
+        Verb::Events { kind: Some(id), after, limit, .. } => events(Some(id), after, limit),
         Verb::Events { event, after, limit, .. } => Request::State(State { target: Some(StateTarget::Events), event, after, limit, ..State::default() }),
         Verb::Logs { level, contains, limit, after } => Request::State(State { target: Some(StateTarget::Logs), level, contains, limit, after, ..State::default() }),
         Verb::Tree { view } => Request::Tree(Tree { view, timeout_ms: None }),
@@ -1198,11 +1331,13 @@ fn to_request(verb: Verb) -> Result<Request, Error> {
         Verb::Reload { what: Some(Files::Data { ids, pack }) } => Request::Reload(Reload::files(ReloadAction::Data, ids, pack)),
         Verb::Tweak { what: Some(TweakVerb::List), .. } => reload(ReloadAction::TweakList, None, None),
         Verb::Tweak { what: Some(TweakVerb::Reset { id }), .. } => reload(ReloadAction::TweakReset, id, None),
-        Verb::Tweak { what: None, id, value } => {
-            // 40 and true are values of their own. Anything else is text.
-            let value = value.map(|v| serde_json::from_str(&v).ok().filter(|v: &Value| v.is_number() || v.is_boolean()).unwrap_or(json!(v)));
-            reload(ReloadAction::TweakSet, id, value)
-        }
+        Verb::Tweak { what: None, id, value } => reload(ReloadAction::TweakSet, id, value.map(plain)),
+        Verb::ClientOption { what: Some(OptionVerb::List), .. } => state(Some(What::Options { id: None }), None, None)?,
+        Verb::ClientOption { what: Some(OptionVerb::Reset { id }), .. } => act(ActAction::ResetOptions, |a| a.option = id),
+        Verb::ClientOption { what: None, id, value } => act(ActAction::SetOption, |a| (a.option, a.value) = (id, value.map(plain))),
+        Verb::Bind { what: Some(BindVerb::List), .. } => state(Some(What::Keys { id: None, contains: None }), None, None)?,
+        Verb::Bind { what: Some(BindVerb::Reset { mapping }), .. } => act(ActAction::ResetKeys, |a| a.mapping = mapping),
+        Verb::Bind { what: None, mapping, key } => act(ActAction::BindKey, |a| (a.mapping, a.key) = (mapping, key)),
         Verb::Mcp | Verb::RecordWorker { .. } | Verb::LaunchWorker { .. } | Verb::Sheet { .. } | Verb::Diff { .. } | Verb::Test { .. } | Verb::Batch { .. } | Verb::Start { .. } | Verb::Watch | Verb::Clean { .. } => return Err(usage("this command sends no request")),
     })
 }
@@ -1213,7 +1348,7 @@ fn print(value: &Value) -> io::Result<()> {
 }
 
 /// Repeats bounded waits, so nothing in the game has to keep a subscription.
-fn follow(run: &Run, event: Option<String>, after: Option<String>, limit: Option<u32>) -> Result<(), Error> {
+fn follow(run: &Run, kind: Option<String>, event: Option<String>, after: Option<String>, limit: Option<u32>) -> Result<(), Error> {
     let send = |request: Request| link::send(run, &request, &Cancel::default()).map(|(value, _)| value);
     let emit = |page: &Value| -> io::Result<()> {
         let mut out = io::stdout().lock();
@@ -1225,13 +1360,14 @@ fn follow(run: &Run, event: Option<String>, after: Option<String>, limit: Option
         }
         out.flush()
     };
-    let mut page = send(Request::State(State { target: Some(StateTarget::Events), event: event.clone(), after, limit, ..State::default() }))?;
+    let filter = kind.as_ref().or(event.as_ref()).cloned().unwrap_or_else(|| "any".into());
+    let mut page = send(Request::State(State { target: Some(StateTarget::Events), id: kind, event, after, limit, ..State::default() }))?;
     loop {
         if emit(&page).is_err() {
             return Ok(());
         }
         let cursor = page["cursor"].as_str().map(String::from);
-        let next = wait(WaitFor::Event, |w| (w.event, w.after, w.timeout_ms) = (event.clone().or(Some("any".into())), cursor.clone(), Some(30_000)));
+        let next = wait(WaitFor::Event, |w| (w.event, w.after, w.timeout_ms) = (Some(filter.clone()), cursor.clone(), Some(30_000)));
         match send(next) {
             Ok(more) => page = more,
             Err(e) if e.code == "timeout" => page = json!({"events": [], "cursor": cursor}),
@@ -1249,6 +1385,8 @@ pub enum Output {
 
 /// Answers a request, from the game or from what it left on disk.
 pub fn dispatch(run: &Run, request: &Request, cancel: &Cancel) -> Result<(Value, Images), Error> {
+    request.validate_local().map_err(usage)?;
+    link::timeout(request)?;
     match request {
         Request::State(state) if state.target == Some(StateTarget::Logs) => logs::read(run, state).map(|log| (log, Images::None)),
         Request::Record(record) => video::record(run, record).map(|result| (result, Images::None)),
@@ -1305,8 +1443,8 @@ pub fn run_verb(run: &Run, cli: Cli, cancel: &Cancel) -> Result<Output, Error> {
             }
             return Ok(Output::Json(json!({"files": results})));
         }
-        Verb::Start { wait: until_ready, window, size, terrain, seed, fresh } => {
-            let options = lifecycle::Options { detached: true, window: *window, size: size.clone(), terrain: *terrain, seed: *seed, fresh: *fresh };
+        Verb::Start { wait: until_ready, server, window, size, terrain, seed, fresh } => {
+            let options = lifecycle::Options { detached: true, server: *server, window: *window, size: size.clone(), terrain: *terrain, seed: *seed, fresh: *fresh };
             let mut started = lifecycle::start(run, &options)?;
             if *until_ready {
                 let request = wait(WaitFor::Ready, |w| w.timeout_ms = cli.timeout.or(Some(600_000)));
@@ -1337,14 +1475,52 @@ pub fn run_verb(run: &Run, cli: Cli, cancel: &Cancel) -> Result<Output, Error> {
     }
 }
 
+/// Check static commands before a fresh batch can delete the world. Commands using
+/// earlier results are parsed after substitution. A fails step can intentionally be invalid.
+fn validate_batch(lines: &[String]) -> Result<(), Error> {
+    let mut any = false;
+    for line in lines {
+        let words = scenario::words(line)?;
+        let Some(first) = words.first() else { continue };
+        any = true;
+        let command = match first.as_str() {
+            "expect" if words.len() == 2 || words.len() == 3 && words[1] == "no"
+                || words.len() >= 4 && matches!(words[2].as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=" | "contains") => continue,
+            "let" if words.len() == 4 && words[2] == "=" => continue,
+            "fails" if words.len() >= 3 => continue,
+            "try" => &words[1..],
+            _ => &words[..],
+        };
+        if command.iter().any(|word| word.contains('{') && word.contains('}')) {
+            continue;
+        }
+        let cli = parse(command)?.within()?;
+        match cli.verb {
+            Verb::Shot { out: None, .. } => return Err(usage("in a batch, shot needs --out FILE")),
+            Verb::Start { .. } | Verb::Test { .. } | Verb::Diff { .. } | Verb::Sheet { .. } => {}
+            other => {
+                let mut request = to_request(other)?;
+                if cli.timeout.is_some() {
+                    request.set_timeout(cli.timeout);
+                }
+                request.validate_local().map_err(usage)?;
+            }
+        }
+    }
+    if !any {
+        return Err(usage("commands must contain at least one step"));
+    }
+    Ok(())
+}
+
 fn execute(cli: Cli) -> Result<(), Error> {
     if let Verb::Mcp = cli.verb {
         mcp::serve();
         return Ok(());
     }
     let run = Run::find()?;
-    if let Verb::Events { event, after, limit, follow: true } = cli.verb {
-        return follow(&run, event, after, limit);
+    if let Verb::Events { kind, event, after, limit, follow: true, .. } = cli.verb {
+        return follow(&run, kind, event, after, limit);
     }
     let unwritten = |e: io::Error| Error::new("write_failed", e.to_string());
     // These print each result as soon as it is there.
@@ -1354,6 +1530,7 @@ fn execute(cli: Cli) -> Result<(), Error> {
     }
     if let Verb::Batch { commands, keep_going, fresh } = cli.verb {
         let commands = if commands.is_empty() { io::stdin().lines().collect::<Result<_, _>>().map_err(unwritten)? } else { commands };
+        validate_batch(&commands)?;
         let failures = scenario::batch(&run, &commands, fresh, keep_going, &Cancel::default(), |step| drop(print(&step)))?;
         return if failures == 0 { Ok(()) } else { Err(Error::new("batch_failed", format!("{failures} of {} commands failed", commands.len()))) };
     }
@@ -1428,9 +1605,16 @@ mod tests {
             ("btadev state inventory", "mc_state", json!({"target": "inventory"})),
             ("btadev state inventory 0 65 2 --side client", "mc_state", json!({"target": "inventory", "pos": [0, 65, 2], "side": "client"})),
             ("btadev state region 0 64 0 10 74 10", "mc_state", json!({"target": "region", "pos": [0, 64, 0], "to": [10, 74, 10]})),
+            ("btadev state navigation abc --limit 5", "mc_state", json!({"target": "navigation", "uuid": "abc", "limit": 5})),
+            ("btadev state mining 0 65 -2", "mc_state", json!({"target": "mining", "pos": [0, 65, -2]})),
+            ("btadev state redstone 0 65 -2 --dimension a:b", "mc_state", json!({"target": "redstone", "pos": [0, 65, -2], "dimension": "a:b"})),
             ("btadev state nbt 0 65 -2", "mc_state", json!({"target": "nbt", "pos": [0, 65, -2]})),
+            ("btadev state nbt 42", "mc_state", json!({"target": "nbt", "uuid": "42"})),
+            ("btadev wait block 0 7 -2 stone", "mc_wait", json!({"for": "block", "block": "stone", "pos": [0, 7, -2]})),
             ("btadev state nbt entity abc", "mc_state", json!({"target": "nbt", "uuid": "abc"})),
             ("btadev state components slot 3 --revision 7", "mc_state", json!({"target": "components", "slot": 3, "revision": 7})),
+            ("btadev state menu", "mc_state", json!({"target": "menu"})),
+            ("btadev state menu --side client --slot 2 --revision 7", "mc_state", json!({"target": "menu", "side": "client", "slot": 2, "revision": 7})),
             ("btadev highlight --entity abc", "mc_screenshot", json!({"action": "highlight", "uuid": "abc"})),
             ("btadev attack", "mc_act", json!({"action": "attack"})),
             ("btadev interact 0 65 2", "mc_act", json!({"action": "interact", "pos": [0, 65, 2]})),
@@ -1460,6 +1644,10 @@ mod tests {
             ("btadev command tp @s ~ ~1 -5", "mc_world", json!({"action": "command", "command": "tp @s ~ ~1 -5"})),
             ("btadev teleport 0.5 65 -0.5", "mc_world", json!({"action": "teleport", "to": [0.5, 65.0, -0.5]})),
             ("btadev wait event pickup --after a:1", "mc_wait", json!({"for": "event", "event": "pickup", "after": "a:1"})),
+            ("btadev wait event example:machine_finished --after a:1", "mc_wait", json!({"for": "event", "event": "example:machine_finished", "after": "a:1"})),
+            ("btadev events --type block_break --after a:1", "mc_state", json!({"target": "events", "id": "block_break", "after": "a:1"})),
+            ("btadev events record game_event projectile_hit", "mc_world", json!({"action": "events", "events": ["game_event", "projectile_hit"]})),
+            ("btadev events record none", "mc_world", json!({"action": "events", "events": []})),
             ("btadev state sounds a:b --limit 5", "mc_state", json!({"target": "sounds", "id": "a:b", "limit": 5})),
             ("btadev wait sound a:b --after a:1", "mc_wait", json!({"for": "sound", "sound": "a:b", "after": "a:1"})),
             ("btadev tick rate 200 --for 400", "mc_wait", json!({"for": "tick_rate", "rate": 200.0, "ticks": 400})),
@@ -1482,6 +1670,18 @@ mod tests {
             ("btadev hitboxes on", "mc_screenshot", json!({"action": "hitboxes", "on": true})),
             ("btadev highlight --clear", "mc_screenshot", json!({"action": "clear_highlights"})),
             ("btadev tweak example:crusher.speed 40", "mc_reload", json!({"action": "tweak_set", "id": "example:crusher.speed", "value": 40})),
+            ("btadev state options fov", "mc_state", json!({"target": "options", "id": "fov"})),
+            ("btadev option list", "mc_state", json!({"target": "options"})),
+            ("btadev option guiScale 2", "mc_act", json!({"action": "set_option", "option": "guiScale", "value": 2})),
+            ("btadev option showSubtitles on", "mc_act", json!({"action": "set_option", "option": "showSubtitles", "value": "on"})),
+            ("btadev option gamma 0.5", "mc_act", json!({"action": "set_option", "option": "gamma", "value": 0.5})),
+            ("btadev option reset", "mc_act", json!({"action": "reset_options"})),
+            ("btadev option reset fov", "mc_act", json!({"action": "reset_options", "option": "fov"})),
+            ("btadev state keys key.jump", "mc_state", json!({"target": "keys", "id": "key.jump"})),
+            ("btadev state keys --contains debug", "mc_state", json!({"target": "keys", "contains": "debug"})),
+            ("btadev bind list", "mc_state", json!({"target": "keys"})),
+            ("btadev bind key.jump 5", "mc_act", json!({"action": "bind_key", "mapping": "key.jump", "key": "5"})),
+            ("btadev bind reset key.jump", "mc_act", json!({"action": "reset_keys", "mapping": "key.jump"})),
         ] {
             let request = parse(line);
             assert_eq!((request.tool(), request.args()), (tool, args.clone()), "{line}");
@@ -1538,6 +1738,44 @@ mod tests {
     #[test]
     fn unknown_mcp_arguments_are_refused() {
         assert!(Request::from_tool("mc_state", json!({"targt": "player"})).is_err());
+    }
+
+    #[test]
+    fn command_groups_are_unique() {
+        allow_negative(Cli::command()).debug_assert();
+    }
+
+    #[test]
+    fn dedicated_server_has_no_window() {
+        let parse = |line: &str| super::parse(&line.split_whitespace().map(String::from).collect::<Vec<_>>());
+        assert!(matches!(parse("start --server --wait").unwrap().verb, Verb::Start { server: true, wait: true, .. }));
+        for line in ["start --server --size 800x450", "start --server --window", "events chat --type pickup", "events record", "state keys key.jump --contains jump"] {
+            assert!(parse(line).is_err(), "{line}");
+        }
+    }
+
+    #[test]
+    fn batch_checks_static_steps_before_reset() {
+        for line in ["# no commands", "bad-command", "state 'unclosed", "wait block 0 7", "try", "record --seconds NaN"] {
+            assert!(validate_batch(&[line.into()]).is_err(), "{line}");
+        }
+        validate_batch(&["tree".into(), "click slot 0 --revision {revision}".into(), "fails bad_request unknown".into()]).unwrap();
+    }
+
+    #[test]
+    fn local_requests_reject_unrelated_fields() {
+        for (tool, args) in [
+            ("mc_state", json!({"target":"logs","id":"abc"})),
+            ("mc_state", json!({"target":"logs","limit":0})),
+            ("mc_world", json!({"action":"stop","block":"stone"})),
+            ("mc_wait", json!({"for":"ready","ticks":0})),
+            ("mc_record", json!({"action":"stop","out":"oops.mp4"})),
+            ("mc_record", json!({"action":"start","fps":0})),
+            ("mc_reload", json!({"action":"changed","id":"abc"})),
+            ("mc_screenshot", json!({"action":"pose","out":"unused.png"})),
+        ] {
+            assert!(Request::from_tool(tool, args).unwrap().validate_local().is_err(), "{tool}");
+        }
     }
 
     #[test]

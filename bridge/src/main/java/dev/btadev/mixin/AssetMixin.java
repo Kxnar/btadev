@@ -12,6 +12,12 @@ abstract class AssetMixin {
     @Inject(method = "getResourceAsStream", at = @At("HEAD"), cancellable = true)
     private void btadev$resource(String name, CallbackInfoReturnable<InputStream> ci) {
         var stream = Assets.lookup(name);
-        if (stream != null) ci.setReturnValue(stream);
+        if (stream != null || Assets.deleted(name)) ci.setReturnValue(stream);
+    }
+
+    @Inject(method = "anyHasFile", at = @At("HEAD"), cancellable = true)
+    private void btadev$exists(String name, CallbackInfoReturnable<Boolean> ci) {
+        if (Assets.deleted(name)) ci.setReturnValue(false);
+        else if (Assets.lookup(name) != null) ci.setReturnValue(true);
     }
 }

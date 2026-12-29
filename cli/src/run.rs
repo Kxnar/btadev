@@ -3,8 +3,9 @@
 use crate::link::Error;
 use crate::os;
 use sha2::{Digest, Sha256};
-use std::env;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
+use std::{env, fs, io};
 
 pub struct Run {
     pub root: PathBuf,
@@ -75,15 +76,54 @@ impl Run {
     }
 
     /// The directories of every run this checkout has had, whatever its name.
-    pub fn all(&self) -> Vec<PathBuf> {
-        let entries = self.base().join("runs").read_dir().into_iter().flatten().flatten();
-        let mut dirs: Vec<PathBuf> = entries
-            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-            .filter(|e| e.file_name().to_str().and_then(|n| n.rsplit_once('-')).is_some_and(|(name, _)| e.file_name() == *directory(&self.root, name)))
-            .map(|e| e.path())
-            .collect();
+    pub fn all(&self) -> Result<Vec<PathBuf>, Error> {
+        let runs = self.base().join("runs");
+        let failed = |e| Error::new("clean_failed", format!("{}: {e}", runs.display()));
+        match runs.symlink_metadata() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
+            Err(e) => return Err(failed(e)),
+            Ok(m) if !m.is_dir() => return Err(failed(io::Error::other("expected a runs directory, not a link or file"))),
+            _ => {}
+        }
+        let mut dirs = vec![];
+        for entry in runs.read_dir().map_err(failed)? {
+            let entry = entry.map_err(failed)?;
+            let filename = entry.file_name();
+            let Some((name, _)) = filename.to_str().and_then(|n| n.rsplit_once('-')) else { continue };
+            if filename == *directory(&self.root, name) {
+                if !entry.file_type().map_err(failed)?.is_dir() {
+                    return Err(failed(io::Error::other(format!("invalid run directory {}", entry.path().display()))));
+                }
+                if self.root.starts_with(os::canonical(&entry.path()).map_err(failed)?) {
+                    return Err(failed(io::Error::other("run contains the project")));
+                }
+                dirs.push(entry.path());
+            }
+        }
         dirs.sort();
-        dirs
+        Ok(dirs)
+    }
+
+    /// Serialize cleanup with the short interval between opening and claiming a
+    /// run lock. The gate lives outside the directories cleanup can remove.
+    pub fn cleanup_gate(&self) -> Result<CleanupGate, Error> {
+        // POSIX record locks are process-wide and closing another descriptor
+        // releases them. Serialize callers within the same MCP server as well.
+        static LOCAL: Mutex<()> = Mutex::new(());
+        let local = LOCAL.lock().unwrap_or_else(|e| e.into_inner());
+        let path = self.base().join("cleanup.lock");
+        let failed = |e| Error::new("clean_failed", format!("{}: {e}", path.display()));
+        let base = self.base();
+        fs::create_dir_all(base.parent().unwrap_or(base)).map_err(failed)?;
+        if let Err(e) = os::create_private(base)
+            && e.kind() != io::ErrorKind::AlreadyExists {
+            return Err(failed(e));
+        }
+        let file = os::private_file(fs::File::options().write(true).create(true).truncate(false)).open(&path).map_err(failed)?;
+        if !os::lock(&file) {
+            return Err(Error::new("busy", "another launch or cleanup is in progress"));
+        }
+        Ok(CleanupGate { _file: file, _local: local })
     }
 
     pub fn socket(&self) -> PathBuf {
@@ -92,8 +132,11 @@ impl Run {
 
     /// The socket is only trusted inside a directory nobody else can enter. False if there is no run yet.
     pub fn check(&self) -> Result<bool, Error> {
-        if self.dir.symlink_metadata().is_err() {
-            return Ok(false);
+        if let Err(e) = self.dir.symlink_metadata() {
+            if e.kind() == io::ErrorKind::NotFound {
+                return Ok(false);
+            }
+            return Err(bad(format!("{}: {e}", self.dir.display())));
         }
         if !os::is_private(&self.dir).map_err(|e| bad(format!("{}: {e}", self.dir.display())))? {
             return Err(bad(format!("{} must be a directory only you can access", self.dir.display())));
@@ -110,4 +153,9 @@ impl Run {
             format!("no game is running for {} (run {}, {}). `btadev start` starts one", self.root.display(), self.name, self.dir.display()),
         )
     }
+}
+
+pub struct CleanupGate {
+    _file: fs::File,
+    _local: MutexGuard<'static, ()>,
 }

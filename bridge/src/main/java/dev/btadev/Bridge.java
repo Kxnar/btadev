@@ -54,6 +54,8 @@ public final class Bridge {
             FileLock lock = lockFile.tryLock();
             if (lock == null) throw new IOException("another game already owns this run");
 
+            ModCheck.verify();
+            World.dedicated = !client;
             Assets.init();
             JavaReload.remember();
         } catch (IOException e) {
@@ -61,10 +63,10 @@ public final class Bridge {
         }
     }
 
-    public static void listen() {
+    public static void listen(Link.Handler handler) {
         Path run = runDirectory();
         try {
-            link = new Link(run.resolve("sock"), Router::handle);
+            link = new Link(run.resolve("sock"), handler);
         } catch (IOException e) {
             throw new IllegalStateException("btadev cannot listen in " + run + ": " + e.getMessage(), e);
         }

@@ -4,10 +4,12 @@ import dev.btadev.*;
 import net.minecraft.client.gui.hud.HudIngame;
 import net.minecraft.client.sound.SoundEngine;
 import net.minecraft.client.sound.SoundEntry;
+import net.minecraft.client.sound.SoundRepository;
 import net.minecraft.core.block.Block;
 import net.minecraft.core.sound.SoundCategory;
 import net.minecraft.core.world.pos.TilePosc;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.*;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
@@ -20,7 +22,7 @@ abstract class EventsMixin {
         if (World.loaded())
             Bridge.EVENTS.add(
                     "block",
-                    "client",
+                    World.side(),
                     World.tick,
                     World.json(
                             "pos",
@@ -40,51 +42,61 @@ abstract class EventsMixin {
 
     @Mixin(value = SoundEngine.class, remap = false)
     abstract static class Sound {
-        @Inject(
-                method =
-                        "playSoundWithID(Lnet/minecraft/client/sound/SoundEntry;Lnet/minecraft/core/sound/SoundCategory;FFLjava/lang/String;)V",
-                at = @At("HEAD"))
+        @Shadow private boolean muted;
+
+        private static final String LOCAL =
+                "playSoundWithID(Lnet/minecraft/client/sound/SoundEntry;Lnet/minecraft/core/sound/SoundCategory;FFLjava/lang/String;Z)V";
+        private static final String POSITIONAL =
+                "playSoundWithIdAtPos(Lnet/minecraft/client/sound/SoundEntry;Lnet/minecraft/core/sound/SoundCategory;FFFFFLjava/lang/String;Z)V";
+        private static final String MUSIC = "playMusic(Lnet/minecraft/client/sound/SoundEntry;FFFFF)V";
+
+        // At the entry overload the requested ID is already lost if the lookup failed.
+        @Redirect(
+                method = {"playSound", "playSoundAt", "playSoundWithID", "playSoundWithIdAtPos", "playMusic"},
+                at = @At(value = "INVOKE", target =
+                        "Lnet/minecraft/client/sound/SoundRepository;getSoundEntry(Ljava/lang/String;)Lnet/minecraft/client/sound/SoundEntry;"))
+        private SoundEntry btadev$lookup(SoundRepository repository, String id) {
+            SoundEntry entry = repository.getSoundEntry(id);
+            if (entry == null && id != null && !id.isEmpty()) Sounds.missing(repository, id);
+            return entry;
+        }
+
+        @Inject(method = LOCAL, at = @At("HEAD"))
         private void btadev$play(
-                SoundEntry entry, SoundCategory category, float volume, float pitch, String source, CallbackInfo ci) {
-            btadev$sound(entry, category, volume, pitch, null);
+                SoundEntry entry, SoundCategory category, float volume, float pitch, String source,
+                boolean subtitle, CallbackInfo ci) {
+            Sounds.begin(entry, category, volume, pitch, source, null, muted, false);
+        }
+
+        @Inject(method = POSITIONAL, at = @At("HEAD"))
+        private void btadev$at(
+                SoundEntry entry, SoundCategory category, float x, float y, float z, float volume,
+                float pitch, String source, boolean subtitle, CallbackInfo ci) {
+            Sounds.begin(entry, category, volume, pitch, source, new float[] {x, y, z}, muted, false);
+        }
+
+        @Inject(method = MUSIC, at = @At("HEAD"))
+        private void btadev$music(
+                SoundEntry entry, float x, float y, float z, float volume, float pitch, CallbackInfo ci) {
+            Sounds.begin(entry, SoundCategory.MUSIC, volume, pitch, SoundEngine.STREAMING, new float[] {x, y, z}, muted, true);
+        }
+
+        @Inject(method = "playBackgroundSound", at = @At("HEAD"))
+        private void btadev$background(SoundEntry entry, CallbackInfo ci) {
+            Sounds.begin(entry, SoundCategory.MUSIC, 1, 1, SoundEngine.BG_MUSIC, null, false, true);
         }
 
         @Inject(
-                method =
-                        "playSoundWithIdAtPos(Lnet/minecraft/client/sound/SoundEntry;Lnet/minecraft/core/sound/SoundCategory;FFFFFLjava/lang/String;)V",
-                at = @At("HEAD"))
-        private void btadev$at(
-                SoundEntry entry,
-                SoundCategory category,
-                float x,
-                float y,
-                float z,
-                float volume,
-                float pitch,
-                String source,
-                CallbackInfo ci) {
-            btadev$sound(entry, category, volume, pitch, new float[] {x, y, z});
+                method = {LOCAL, POSITIONAL, MUSIC, "playBackgroundSound"},
+                at = @At(value = "INVOKE", target = "Lpaulscode/sound/SoundSystem;play(Ljava/lang/String;)V",
+                        shift = At.Shift.AFTER))
+        private void btadev$started(CallbackInfo ci) {
+            Sounds.started();
         }
 
-        private static void btadev$sound(SoundEntry e, SoundCategory category, float volume, float pitch, float[] pos) {
-            if (Bridge.ACTIVE && e != null && e.parent != null)
-                Bridge.EVENTS.add(
-                        "sound",
-                        "client",
-                        World.tick,
-                        World.json(
-                                "id",
-                                e.parent.getEventID(),
-                                "file",
-                                e.name,
-                                "category",
-                                category.toString(),
-                                "volume",
-                                volume,
-                                "pitch",
-                                pitch,
-                                "pos",
-                                pos));
+        @Inject(method = {LOCAL, POSITIONAL, MUSIC, "playBackgroundSound"}, at = @At("RETURN"))
+        private void btadev$finish(CallbackInfo ci) {
+            Sounds.finish();
         }
     }
 }
