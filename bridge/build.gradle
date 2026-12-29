@@ -1,0 +1,37 @@
+plugins { id 'java' }
+repositories { mavenCentral() }
+
+apply from: '../prism.gradle'
+configurations { runtimeGame; glfwNative }
+dependencies {
+    compileOnly files(btadevGame.client, btadevGame.loader, btadevGame.mixin)
+    ['asm', 'asm-analysis', 'asm-commons', 'asm-tree', 'asm-util'].each {
+        runtimeGame "org.ow2.asm:$it:9.9"
+    }
+    def windows = System.getProperty('os.name').startsWith('Windows')
+    def platform = windows ? 'windows' : 'linux'
+    if (System.getProperty('os.arch') == 'aarch64') platform += '-arm64'
+    ['lwjgl', 'lwjgl-glfw', 'lwjgl-openal', 'lwjgl-opengl', 'lwjgl-stb'].each {
+        runtimeGame "org.lwjgl:$it:3.3.3"
+        runtimeGame "org.lwjgl:$it:3.3.3:natives-$platform"
+        if (it == 'lwjgl-glfw' && !windows) glfwNative("org.lwjgl:$it:3.4.1:natives-$platform") { transitive = false }
+    }
+    compileOnly files(configurations.runtimeGame)
+}
+compileJava {
+    options.release = 17
+    options.encoding = 'UTF-8'
+    options.compilerArgs += ['-proc:none']
+}
+tasks.register('libraries', Sync) {
+    from configurations.runtimeGame
+    into layout.buildDirectory.dir('runtime')
+}
+assemble.dependsOn libraries
+libraries {
+    from({ configurations.glfwNative.collect { zipTree(it) } }) {
+        include '**/libglfw.so'
+        eachFile { path = name }
+        includeEmptyDirs = false
+    }
+}

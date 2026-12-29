@@ -1,0 +1,23 @@
+// Resolve game files without launching Prism or opening its accounts, options, saves or mods.
+def windows = System.getProperty('os.name').startsWith('Windows')
+def home = System.getProperty('user.home')
+def root = System.getenv('BTADEV_PRISM') ?: findProperty('prismDirectory') ?: (windows ?
+    "${System.getenv('APPDATA')}/PrismLauncher" : "$home/.local/share/PrismLauncher")
+def prism = file(root)
+def loader = 'libraries/fabric-loader-0.18.4-bta.11.jar'
+def instances = new File(prism, 'instances')
+def selected = System.getenv('BTADEV_INSTANCE') ?: findProperty('prismInstance')
+def instance = selected ? new File(instances, selected) :
+    (instances.listFiles() ?: []).findAll { new File(it, loader).isFile() }.sort().find()
+if (!instance) throw new GradleException("btadev: no BTA 8.0.1 instance with Fabric Loader 0.18.4-bta.11 in $instances. Set BTADEV_PRISM or BTADEV_INSTANCE.")
+def libraries = new File(prism, 'libraries')
+ext.btadevGame = [
+    client: new File(libraries, 'net/betterthanadventure/bta-client/v8.0.1/bta-client-v8.0.1-client.jar'),
+    beta: new File(libraries, 'com/mojang/minecraft/b1.7.3/minecraft-b1.7.3-client.jar'),
+    mixin: new File(libraries, 'net/fabricmc/sponge-mixin/0.17.0+mixin.0.8.7/sponge-mixin-0.17.0+mixin.0.8.7.jar'),
+    loader: new File(instance, loader)
+]
+btadevGame.values().each {
+    if (!it.isFile()) throw new GradleException("btadev: missing $it. Launch the modded instance in Prism once and check BTADEV_PRISM and BTADEV_INSTANCE.")
+}
+btadevGame.resources = ['minecraft/resources', '.minecraft/resources'].collect { new File(instance, it) }.find { it.directory }

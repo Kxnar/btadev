@@ -1,0 +1,7 @@
+plugins { id 'java' }
+apply from: '../prism.gradle'
+dependencies { compileOnly files(btadevGame.loader, btadevGame.client, btadevGame.mixin) }
+compileJava {
+    options.release = 17
+    options.compilerArgs += ['-proc:none']
+}

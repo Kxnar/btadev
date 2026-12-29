@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "id": "lamp",
+  "name": "Test lamp",
+  "version": "1.0.0",
+  "environment": "client",
+  "mixins": ["lamp.mixins.json"],
+  "entrypoints": { "btadev:tweaks": ["example.Controls"] }
+}

@@ -1,0 +1,437 @@
+// Starts this checkout's BTA client with the btadev bridge, in a private directory:
+//   ./gradlew -I "$BTADEV_HOME/dev.gradle" btadevClient
+// Only the requested development launch uses this script. Ordinary builds are unaffected.
+
+import groovy.json.JsonOutput
+import java.nio.channels.FileChannel
+import java.nio.channels.OverlappingFileLockException
+import java.nio.file.FileSystems
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.Path
+import java.nio.file.StandardOpenOption
+import java.nio.file.attribute.AclEntry
+import java.nio.file.attribute.AclEntryFlag
+import java.nio.file.attribute.AclEntryPermission
+import java.nio.file.attribute.AclEntryType
+import java.nio.file.attribute.AclFileAttributeView
+import java.nio.file.attribute.FileAttribute
+import java.nio.file.attribute.PosixFilePermissions
+import java.nio.file.attribute.UserPrincipal
+import java.nio.file.attribute.UserPrincipalNotFoundException
+import java.security.MessageDigest
+import java.util.zip.ZipFile
+
+import org.gradle.api.services.BuildService
+import org.gradle.api.services.BuildServiceParameters
+
+/** What it takes to compile one source set the way Gradle does. The bridge reads it to reload Java. */
+class JavaSources implements Serializable {
+    List<String> sources, outputs, options
+    FileCollection classpath
+
+    Map describe() {
+        [sources: sources, outputs: outputs, options: options, classpath: classpath.files.collect { it.path }]
+    }
+}
+
+/**
+ * Holds build.lock while a build works on a run, for every service of the build in turn. To write its configuration
+ * cache, Gradle closes everything it configured with and starts anew for the tasks, maybe with these classes loaded
+ * once more. Static fields would then not be shared, but a JVM knows its threads by name, so this is one. For the same
+ * reason nobody may name its type to call it.
+ */
+class LockKeeper extends Thread {
+    /** How long the lock outlasts one service if another should follow. Only a build that ends in between takes that long. */
+    private static final long PATIENCE = 10_000_000_000L
+
+    private final FileChannel file
+    private int users = 1
+    private boolean tasksFollow, ended
+    private long left
+
+    private LockKeeper(String name, FileChannel file) {
+        super(name)
+        this.file = file
+        daemon = true
+    }
+
+    /** The keeper for this run, for one more user. Null if another process has the lock. */
+    static Object join(String run) {
+        def name = "btadev build.lock ${run}".toString()
+        // The same object for everyone in this JVM.
+        synchronized (name.intern()) {
+            def root = Thread.currentThread().threadGroup
+            while (root.parent != null) root = root.parent
+            def threads = new Thread[root.activeCount() * 2 + 64]
+            int count = root.enumerate(threads, true)
+            for (int i = 0; i < count; i++) {
+                if (threads[i].name == name && threads[i].enter()) return threads[i]
+            }
+            def file = FileChannel.open(Path.of(run, 'build.lock'), StandardOpenOption.CREATE, StandardOpenOption.WRITE)
+            def keeper = null
+            try {
+                if (file.tryLock() == null) return null
+                // Written with the lock, for when it was taken.
+                file.truncate(0).write(java.nio.ByteBuffer.wrap('1'.bytes))
+                keeper = new LockKeeper(name, file)
+                keeper.start()
+                return keeper
+            } finally {
+                if (keeper == null) file.close()
+            }
+        }
+    }
+
+    /** False if the lock is free again. */
+    synchronized boolean enter() {
+        if (ended) return false
+        users++
+        return true
+    }
+
+    /** Whether our first task is still to come, in the service that is there now or in one after it. */
+    synchronized void expectTasks(boolean expected) {
+        tasksFollow = expected
+    }
+
+    synchronized void leave() {
+        if (--users > 0) return
+        left = System.nanoTime()
+        if (!tasksFollow) release()
+        notifyAll()
+    }
+
+    private void release() {
+        ended = true
+        file.close()
+    }
+
+    @Override
+    synchronized void run() {
+        while (!ended) {
+            long rest = users > 0 ? 0 : PATIENCE - (System.nanoTime() - left)
+            if (users == 0 && rest <= 0) release()
+            else wait(rest.intdiv(1_000_000) + (users > 0 ? 0 : 1))
+        }
+    }
+}
+
+/**
+ * Tells btadev that this Gradle works on a run, from its start to its end, so that waiting for the game does not give
+ * up early. The system frees the lock if Gradle dies.
+ */
+abstract class Working implements BuildService<Working.Parameters>, AutoCloseable {
+    interface Parameters extends BuildServiceParameters {
+        Property<String> getBase()
+        Property<String> getRun()
+    }
+
+    private Object keeper
+
+    Working() {
+        try {
+            PrepareRun.prepareDirectories(parameters.base.get(), parameters.run.get())
+            keeper = LockKeeper.join(parameters.run.get())
+        } catch (IOException | GradleException | OverlappingFileLockException ignored) {
+            // If it matters, preparing the run says so.
+        }
+    }
+
+    void expectTasks(boolean expected) {
+        keeper?.expectTasks(expected)
+    }
+
+    void close() {
+        keeper?.leave()
+        keeper = null
+    }
+}
+
+/** Tells that service that the tasks have begun. Starts it if everything before them came from the configuration cache. */
+class AnnounceWork implements Action<Task>, Serializable {
+    Provider<Working> working
+
+    void execute(Task task) {
+        working.get().expectTasks(false)
+    }
+}
+
+/** Prepares the run directory just before the game starts. */
+class PrepareRun implements Action<Task>, Serializable {
+    String base, run, project, name, terrain, assets
+    boolean fresh
+    List<String> resources
+    List<JavaSources> java
+
+    /** Our account. Its name alone can also be that of the computer. */
+    private static UserPrincipal windowsUser() {
+        def accounts = FileSystems.default.userPrincipalLookupService
+        def name = System.getProperty('user.name')
+        try {
+            return accounts.lookupPrincipalByName(System.getenv('USERDOMAIN') + '\\' + name)
+        } catch (UserPrincipalNotFoundException ignored) {
+            return accounts.lookupPrincipalByName(name)
+        }
+    }
+
+    /** What mode 700 is elsewhere: one rule, for us, that everything made inside gets too. */
+    private static void makePrivateOnWindows(Path dir) {
+        def me = windowsUser()
+        if (!Files.exists(dir, LinkOption.NOFOLLOW_LINKS)) {
+            Files.createDirectories(dir.parent)
+            def rules = [AclEntry.newBuilder().setType(AclEntryType.ALLOW).setPrincipal(me).setPermissions(EnumSet.allOf(AclEntryPermission))
+                    .setFlags(AclEntryFlag.FILE_INHERIT, AclEntryFlag.DIRECTORY_INHERIT).build()]
+            Files.createDirectory(dir, [name: { 'acl:acl' }, value: { rules }] as FileAttribute)
+            // It would belong to all administrators if Gradle runs as one.
+            Files.setOwner(dir, me)
+        }
+        def view = Files.getFileAttributeView(dir, AclFileAttributeView, LinkOption.NOFOLLOW_LINKS)
+        if (!Files.isDirectory(dir, LinkOption.NOFOLLOW_LINKS) || view.owner != me || view.acl.any { it.type() == AclEntryType.ALLOW && it.principal() != me }) {
+            throw new GradleException("btadev: ${dir} must be a directory only you can access. Remove it, and btadev makes it again")
+        }
+    }
+
+    private static void makePrivate(Path dir) {
+        if (System.getProperty('os.name').startsWith('Windows')) {
+            makePrivateOnWindows(dir)
+            return
+        }
+        if (!Files.exists(dir, LinkOption.NOFOLLOW_LINKS)) {
+            Files.createDirectories(dir.parent)
+            Files.createDirectory(dir, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString('rwx------')))
+        }
+        def open = PosixFilePermissions.toString(Files.getPosixFilePermissions(dir, LinkOption.NOFOLLOW_LINKS)).substring(3)
+        if (!Files.isDirectory(dir, LinkOption.NOFOLLOW_LINKS) || open != '------') {
+            throw new GradleException("btadev: ${dir} must be a directory only you can access (chmod 700)")
+        }
+    }
+
+    static void prepareDirectories(String base, String run) {
+        // One that is there already may have the usual rules of Windows. Those inside have their own.
+        if (!System.getProperty('os.name').startsWith('Windows') || !Files.exists(Path.of(base))) makePrivate(Path.of(base))
+        makePrivate(Path.of(base, 'runs'))
+        makePrivate(Path.of(run))
+    }
+
+    void execute(Task task) {
+        def dir = Path.of(run)
+        prepareDirectories(base, run)
+        if (dir.resolve('sock').toString().bytes.length > 107) {
+            throw new GradleException("btadev: ${dir}/sock is too long for a socket, set a shorter BTADEV_DIR")
+        }
+        FileChannel.open(dir.resolve('lock'), StandardOpenOption.CREATE, StandardOpenOption.WRITE).withCloseable { file ->
+            def lock = null
+            try {
+                lock = file.tryLock()
+            } catch (OverlappingFileLockException ignored) {
+            }
+            if (lock == null) {
+                throw new GradleException("btadev: a game already owns run '${name}' (${dir}). Stop it with 'btadev stop', or set BTADEV_RUN to use another run")
+            }
+            try {
+                def game = dir.resolve('client')
+                makePrivate(game)
+                prepareWorld(game)
+                Files.write(dir.resolve('resources'), resources)
+                Files.writeString(dir.resolve('java.json'), JsonOutput.toJson(java.collect { it.describe() }))
+                if (assets != null && !Files.exists(game.resolve('resources'))) {
+                    // Private copies. Changes in a test cannot reach a real Prism instance.
+                    def source = Path.of(assets)
+                    def temp = Files.createTempDirectory(game, 'resources-')
+                    Files.walk(source).withCloseable { paths ->
+                        paths.forEach { path ->
+                            def target = temp.resolve(source.relativize(path))
+                            if (Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) Files.copy(path, target)
+                            else if (Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)) Files.createDirectories(target)
+                        }
+                    }
+                    Files.move(temp, game.resolve('resources'))
+                }
+            } finally {
+                lock.release()
+            }
+        }
+        println "btadev: run '${name}' of ${project}"
+        println "btadev: ${dir}"
+    }
+
+    /** Decides what the test world is made of, as "flat 0" or "normal SEED". A world that exists keeps its terrain. */
+    private void prepareWorld(Path game) {
+        def world = game.resolve('saves/btadev')
+        def note = game.resolve('terrain')
+        if (fresh) {
+            if (Files.isSymbolicLink(game.resolve('saves')) || Files.isSymbolicLink(world)) throw new GradleException("btadev: refusing a linked saves directory")
+            if (Files.exists(world)) Files.walk(world).withCloseable { paths ->
+                paths.sorted(Comparator.reverseOrder()).forEach { Files.delete(it) }
+            }
+            // Windows keeps files that some program still has open.
+            if (Files.exists(world)) throw new GradleException("btadev: ${world} could not be deleted. Close whatever still uses it")
+        }
+        def current = Files.exists(note) ? Files.readString(note).strip() : 'flat 0'
+        if (Files.exists(world)) {
+            if (terrain != null && terrain != current) {
+                throw new GradleException("btadev: the test world of run '${name}' has ${current} terrain, not ${terrain}. Start with --fresh (BTADEV_FRESH=1) to delete it, or use another run")
+            }
+            return
+        }
+        Files.writeString(note, terrain ?: 'flat 0')
+    }
+}
+
+def toolkit = initscript.sourceFile.parentFile.canonicalFile
+
+/** JetBrains' Java, which can change more of a running game. Used if get-jbr.sh put one here that is new enough. */
+def jetbrains = { Project project, int needed ->
+    if (System.getenv('BTADEV_JBR') in ['0', 'false']) return null
+    // Asked through Gradle, so that its configuration cache notices one that was fetched later.
+    def home = [21, 25].findAll { it >= needed }.collect { new File(toolkit, "jbr-${it}") }.find {
+        project.providers.fileContents(project.layout.projectDirectory.file(new File(it, 'release').path)).asText.present
+    }
+    home == null ? null : new File(home, System.getProperty('os.name').startsWith('Windows') ? 'bin/java.exe' : 'bin/java')
+}
+
+/** The name, base directory, project and directory of the run. */
+def runOf = { File directory ->
+    def name = System.getenv('BTADEV_RUN') ?: 'dev'
+    if (!(name ==~ /[A-Za-z0-9_-]{1,24}/)) throw new GradleException("btadev: BTADEV_RUN '${name}' must be 1 to 24 letters, digits, - or _")
+    def base = new File(System.getenv('BTADEV_DIR') ?: "${System.getProperty('user.home')}/.cache/btadev")
+    if (!base.absolute) throw new GradleException("btadev: BTADEV_DIR '${base}' must be an absolute path")
+    // The CLI derives the same directory from the same two values.
+    def root = directory.toPath().toRealPath().toString()
+    def digest = MessageDigest.getInstance('SHA-256').digest((root + '\0' + name).getBytes('UTF-8'))
+    [name, base, root, new File(base, "runs/${name}-${digest.encodeHex().toString().substring(0, 12)}")]
+}
+
+def working = { File base, File run ->
+    gradle.sharedServices.registerIfAbsent("btadev ${run.name}", Working) {
+        it.parameters.base.set(base.path)
+        it.parameters.run.set(run.path)
+    }
+}
+
+// As early as possible, because a project can take a while to configure. A build that this one includes has no run.
+if (gradle.parent == null) {
+    gradle.settingsEvaluated { settings ->
+        def (String name, File base, String root, File run) = runOf(settings.rootDir)
+        def service = working(base, run)
+        // A build before this one may have expected some.
+        service.get().expectTasks(false)
+        gradle.taskGraph.whenReady { graph ->
+            service.get().expectTasks(graph.allTasks.any { it.name == 'btadevAnnounce' })
+        }
+    }
+}
+
+def configureBta = { Project project ->
+    project.apply from: new File(toolkit, 'prism.gradle')
+    def game = project.btadevGame
+    def bridge = new File(toolkit, 'btadev-bridge.jar')
+    def mainSet = project.sourceSets.main
+    def (String name, File base, String root, File run) = runOf(project.rootDir)
+
+    def resources = [mainSet].collectMany { set ->
+        set.resources.srcDirs.findAll { it.directory }.collect { "${it.canonicalPath}\t${set.output.resourcesDir.absolutePath}".toString() }
+    }
+
+    def java = [mainSet].collect { set ->
+        def compile = project.tasks.getByName(set.compileJavaTaskName)
+        def level = compile.options.release.orNull
+        def options = level != null ? ['--release', level.toString()] : ['-source', compile.sourceCompatibility, '-target', compile.targetCompatibility]
+        // The first output is where Java goes. Kotlin and others follow.
+        def main = set.java.classesDirectory.get().asFile
+        def kotlin = set.extensions.findByName('kotlin')?.srcDirs ?: []
+        new JavaSources(
+            sources: (set.java.srcDirs + kotlin).collect { it.path }.unique(),
+            outputs: ([main] + set.output.classesDirs.files).collect { it.path }.unique(),
+            options: options + compile.options.compilerArgs.collect { it.toString() }.findAll { !it.startsWith('-A') },
+            classpath: set.compileClasspath)
+    }
+
+    def asked = { String key -> System.getenv(key)?.toLowerCase() }
+    def linux = System.getProperty('os.name') == 'Linux'
+    def headless = asked('BTADEV_HEADLESS') in ['1', 'true']
+    // Windows gives even a service a desktop of its own, so there a window that never shows does the same.
+    def unseen = headless && System.getProperty('os.name').startsWith('Windows')
+    if (unseen) headless = false
+    if (headless && !linux) throw new GradleException('btadev: BTADEV_HEADLESS only works on Linux and Windows. BTADEV_HIDDEN=1 keeps the window hidden here')
+    // Without a display the game could only fail to start.
+    if (linux && asked('BTADEV_HEADLESS') == null && !System.getenv('DISPLAY') && !System.getenv('WAYLAND_DISPLAY')) headless = true
+    def hidden = headless || unseen || asked('BTADEV_HIDDEN') in ['1', 'true']
+
+    def render = asked('BTADEV_RENDER') ?: ''
+    if (!(render in ['', 'always', 'demand'])) throw new GradleException("btadev: BTADEV_RENDER must be demand or always, not '${render}'")
+
+    def size = System.getenv('BTADEV_SIZE') ?: ''
+    if (!(size ==~ /(\d{3,4}x\d{3,4})?/)) throw new GradleException("btadev: BTADEV_SIZE must be a width and height such as 1280x720, not '${size}'")
+    def terrain = System.getenv('BTADEV_TERRAIN') ?: null
+    if (terrain == 'normal' || terrain == 'flat') terrain += ' 0'
+    if (terrain != null && !(terrain ==~ /flat 0|normal -?\d{1,19}/)) throw new GradleException("btadev: BTADEV_TERRAIN must be flat, normal or normal SEED, not '${terrain}'")
+    def fresh = asked('BTADEV_FRESH') in ['1', 'true']
+
+    def service = working(base, run)
+    def announce = project.tasks.register('btadevAnnounce') {
+        it.usesService(service)
+        it.doLast(new AnnounceWork(working: service))
+    }
+    project.tasks.configureEach { if (it.name != 'btadevAnnounce') it.mustRunAfter(announce) }
+
+    def dir = new File(run, 'client')
+    def prepare = new PrepareRun(base: base.path, run: run.path, project: root,
+            name: name, resources: resources, java: java, terrain: terrain, fresh: fresh, assets: game.resources?.path)
+    def release = System.getenv('BTADEV_JAR')
+    if (release) prepare.java = []
+    def mod = release ? project.file(release) : project.tasks.named('jar').get().archiveFile.get().asFile
+    def extra = (System.getenv('BTADEV_MODS') ?: '').split(File.pathSeparator).findAll { it }.collect { project.file(it) }
+    // Include other Fabric mods declared as runtime dependencies. The game's own
+    // libraries stay pinned to Prism and the bridge never enters a project configuration.
+    def runtime = project.configurations.runtimeClasspath
+    def better = jetbrains(project, 17)
+    project.tasks.register('btadevClient', JavaExec) { task ->
+        task.dependsOn(announce)
+        if (!release) task.dependsOn(project.tasks.named('jar'), runtime.buildDependencies)
+        task.usesService(service)
+        task.classpath = project.files(game.loader, game.client, game.beta, game.mixin,
+                project.fileTree(new File(toolkit, 'runtime')) { include '*.jar' })
+        task.workingDir = dir
+        task.mainClass = 'net.fabricmc.loader.impl.launch.knot.KnotClient'
+        task.args '--gameDir', dir.path, '--username', 'btadev', '--uuid', '7acc3675-7bc2-36ad-aae6-b6c1aa312367'
+        task.jvmArgs '-Xmx2g', "-javaagent:${game.mixin}"
+        if (better) {
+            task.executable = better.path
+            task.jvmArgs '-XX:+AllowEnhancedClassRedefinition'
+        }
+        task.systemProperties([
+            'btadev.run': run.path, 'btadev.release': release != null, 'btadev.render': render,
+            'btadev.headless': headless, 'btadev.hidden': hidden, 'btadev.size': size ?: '854x480',
+        ])
+        // The bridge reads an OpenGL framebuffer. Keep BTA Optimisations on its GL backend for this JVM.
+        task.systemProperty('btaopt.renderer', 'opengl')
+        if (hidden) task.environment('ALSOFT_DRIVERS', 'null')
+        if (hidden) task.systemProperty("java.awt.headless", "true")
+        if (headless) task.systemProperty('org.lwjgl.glfw.libname', new File(toolkit, 'runtime/libglfw.so').path)
+        if (headless) task.environment('EGL_PLATFORM', 'surfaceless')
+        task.doFirst {
+            ([bridge, mod] + extra).each { if (!it.exists()) throw new GradleException("btadev: missing $it") }
+            new ZipFile(mod).withCloseable { zip ->
+                if (!zip.getEntry('fabric.mod.json')) throw new GradleException("btadev: $mod contains no fabric.mod.json. Set BTADEV_JAR to the built mod JAR.")
+            }
+            def mods = [bridge, mod] + extra
+            if (!release) {
+                runtime.files.findAll { it.isFile() && it.name.endsWith('.jar') && !game.values().contains(it) }.each { dependency ->
+                    new ZipFile(dependency).withCloseable { zip ->
+                        if (zip.getEntry('fabric.mod.json')) mods.add(dependency)
+                    }
+                }
+            }
+            task.systemProperty('fabric.addMods', mods*.absolutePath.unique().join(File.pathSeparator))
+            prepare.execute(task)
+        }
+    }
+}
+gradle.rootProject { project ->
+    project.afterEvaluate {
+        if (!project.plugins.hasPlugin('java')) throw new GradleException('btadev needs a Java mod project with a jar task')
+        configureBta(project)
+    }
+}

@@ -1,0 +1,7 @@
+{
+  "required": true,
+  "package": "dev.btadev.mixin",
+  "compatibilityLevel": "JAVA_17",
+  "injectors": {"defaultRequire": 1},
+  "client": ["WindowMixin", "GameMixin", "GameAccess", "AssetMixin", "ProfilerMixin", "RenderMixin", "VisibilityMixin", "PickupMixin", "AudioMixin", "EventsMixin", "EventsMixin$Chat", "EventsMixin$Sound"]
+}

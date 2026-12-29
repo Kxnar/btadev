@@ -1,0 +1,13 @@
+close
+teleport 0.5 7 0.5
+setblock 0 7 2 minecraft:block/chest_planks_oak
+interact 0 7 2
+wait screen ScreenContainer
+tree
+expect slots.0.id == 0
+expect slots.62.id == 62
+click slot 0 --revision {revision}
+close
+wait screen none
+state inventory 0 7 2
+expect size == 27

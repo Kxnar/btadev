@@ -1,0 +1,17 @@
+# Exercise the regular mod key, then exercise the optional fixture.
+close
+teleport 0.5 7 0.5
+setblock 0 7 2 minecraft:block/stone
+look --at 0 7 2
+state target
+expect id == minecraft:block/stone
+key l
+state block 0 7 2
+expect id == minecraft:block/glowstone
+key l
+state block 0 7 2
+expect id == minecraft:block/stone
+tweak lamp:lit true
+expect value == true
+state block 0 7 2
+expect id == minecraft:block/glowstone

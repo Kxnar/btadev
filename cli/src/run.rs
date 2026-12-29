@@ -1,0 +1,113 @@
+//! Finds the run that belongs to the current checkout. dev.gradle derives the same paths.
+
+use crate::link::Error;
+use crate::os;
+use sha2::{Digest, Sha256};
+use std::env;
+use std::path::{Path, PathBuf};
+
+pub struct Run {
+    pub root: PathBuf,
+    pub name: String,
+    pub dir: PathBuf,
+}
+
+fn bad(message: String) -> Error {
+    Error::new("bad_run", message)
+}
+
+fn project_root() -> Result<PathBuf, Error> {
+    if let Some(root) = env::var_os("BTADEV_PROJECT").filter(|r| !r.is_empty()) {
+        return os::canonical(Path::new(&root))
+            .map_err(|e| bad(format!("BTADEV_PROJECT {}: {e}", Path::new(&root).display())));
+    }
+    let here = env::current_dir()
+        .and_then(|d| os::canonical(&d))
+        .map_err(|e| bad(format!("current directory: {e}")))?;
+    let find = |names: &[&str]| {
+        here.ancestors()
+            .find(|d| names.iter().any(|n| d.join(n).is_file()))
+            .map(Path::to_path_buf)
+    };
+    find(&["settings.gradle", "settings.gradle.kts"])
+        .or_else(|| find(&["gradlew"]))
+        .ok_or_else(|| bad(format!("no Gradle project at or above {}. Run btadev in the checkout or set BTADEV_PROJECT", here.display())))
+}
+
+/// The directory name of a checkout's run.
+fn directory(root: &Path, name: &str) -> String {
+    let mut hash = Sha256::new();
+    hash.update(os::path_bytes(root));
+    hash.update([0]);
+    hash.update(name.as_bytes());
+    let id: String = hash.finalize().iter().take(6).map(|b| format!("{b:02x}")).collect();
+    format!("{name}-{id}")
+}
+
+impl Run {
+    pub fn find() -> Result<Run, Error> {
+        Run::named(None)
+    }
+
+    /// The run of this name, or without one BTADEV_RUN's.
+    pub fn named(name: Option<&str>) -> Result<Run, Error> {
+        let root = project_root()?;
+        let name = name.map(String::from).or_else(|| env::var("BTADEV_RUN").ok().filter(|n| !n.is_empty())).unwrap_or("dev".into());
+        let short = (1..=24).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        if !short {
+            return Err(bad(format!("run name {name:?} must be 1 to 24 letters, digits, - or _")));
+        }
+        let base = match env::var_os("BTADEV_DIR").filter(|d| !d.is_empty()) {
+            // Windows also takes slashes, and would show a mixture.
+            Some(dir) => Path::new(&dir).components().collect(),
+            None => PathBuf::from(os::home().ok_or_else(|| bad("neither BTADEV_DIR nor a home directory is set".into()))?).join(".cache").join("btadev"),
+        };
+        if !base.is_absolute() {
+            return Err(bad(format!("BTADEV_DIR {} must be an absolute path", base.display())));
+        }
+        let dir = base.join("runs").join(directory(&root, &name));
+        Ok(Run { root, name, dir })
+    }
+
+    /// Where btadev keeps everything, BTADEV_DIR or ~/.cache/btadev.
+    pub fn base(&self) -> &Path {
+        self.dir.ancestors().nth(2).unwrap()
+    }
+
+    /// The directories of every run this checkout has had, whatever its name.
+    pub fn all(&self) -> Vec<PathBuf> {
+        let entries = self.base().join("runs").read_dir().into_iter().flatten().flatten();
+        let mut dirs: Vec<PathBuf> = entries
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+            .filter(|e| e.file_name().to_str().and_then(|n| n.rsplit_once('-')).is_some_and(|(name, _)| e.file_name() == *directory(&self.root, name)))
+            .map(|e| e.path())
+            .collect();
+        dirs.sort();
+        dirs
+    }
+
+    pub fn socket(&self) -> PathBuf {
+        self.dir.join("sock")
+    }
+
+    /// The socket is only trusted inside a directory nobody else can enter. False if there is no run yet.
+    pub fn check(&self) -> Result<bool, Error> {
+        if self.dir.symlink_metadata().is_err() {
+            return Ok(false);
+        }
+        if !os::is_private(&self.dir).map_err(|e| bad(format!("{}: {e}", self.dir.display())))? {
+            return Err(bad(format!("{} must be a directory only you can access", self.dir.display())));
+        }
+        if self.socket().as_os_str().len() > 107 {
+            return Err(bad(format!("{} is too long for a socket, set a shorter BTADEV_DIR", self.socket().display())));
+        }
+        Ok(true)
+    }
+
+    pub fn not_running(&self) -> Error {
+        Error::new(
+            "not_running",
+            format!("no game is running for {} (run {}, {}). `btadev start` starts one", self.root.display(), self.name, self.dir.display()),
+        )
+    }
+}
