@@ -2,7 +2,7 @@
 
 Simple, lightweight tooling for agent-driven [Better than Adventure!](https://www.betterthanadventure.net/) mod development.
 
-This is [mcdev](https://github.com/Kxnar/mcdev) for BTA 8.0.1. Your agent can launch a real client, play in a separate world, inspect what happened, change Java while the game is running and rerun the same checks.
+This is [mcdev](https://github.com/Kxnar/mcdev) for BTA 8.0.1. Your agent can launch a client or [dedicated server](GUIDE.md#dedicated-server), inspect a private test world, change Java and recipes while the game is running and rerun the same checks.
 
 [Give this to your agent](GUIDE.md#give-this-to-your-agent) · [MCP setup](GUIDE.md#mcp) · [Example mod](example/)
 

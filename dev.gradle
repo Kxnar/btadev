@@ -518,7 +518,8 @@ def configureBta = { Project project ->
                     def module = { File file -> file.name.replaceFirst(/-[bv]?[0-9].*\.jar$/, '.jar') }
                     def pinned = task.classpath.files.collect(module) as Set
                     runtime.files.each { dependency ->
-                        if (dependency in mods || module(dependency) in pinned) return
+                        if (dependency in mods || module(dependency) in pinned ||
+                                dependency in [game.client, game.beta, serverJar]) return
                         if (dependency.directory) {
                             if (new File(dependency, 'fabric.mod.json').isFile()) mods.add(dependency)
                             else task.classpath(dependency)
@@ -532,8 +533,16 @@ def configureBta = { Project project ->
                 }
                 task.systemProperty('fabric.addMods', mods*.absolutePath.unique().join(File.pathSeparator))
                 if (!server && renderer == 'vulkan' && !mods.any { file ->
-                    if (file.directory) return new File(file, "dev/kxnar/bta/vulkan/OpenGlOnVulkan.class").isFile()
-                    new ZipFile(file).withCloseable { it.getEntry('dev/kxnar/bta/vulkan/OpenGlOnVulkan.class') != null }
+                    if (file.directory) {
+                        def manifest = new File(file, 'fabric.mod.json')
+                        return manifest.isFile() && new JsonSlurper().parse(manifest).id == 'btaoptimisations'
+                    }
+                    new ZipFile(file).withCloseable { zip ->
+                        def manifest = zip.getEntry('fabric.mod.json')
+                        manifest && zip.getInputStream(manifest).withCloseable {
+                            new JsonSlurper().parse(it, 'UTF-8').id == 'btaoptimisations'
+                        }
+                    }
                 }) throw new GradleException('btadev: Vulkan requires BTA Optimisations 0.3.0. Set BTADEV_MODS to its JAR path.')
                 prepare.execute(task)
                 if (!server && privateDisplay) service.get().privateDisplay(task, size ?: '854x480')

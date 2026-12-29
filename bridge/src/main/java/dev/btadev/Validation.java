@@ -178,8 +178,14 @@ final class Validation {
                 a.only("pos", "face");
                 a.pos("pos");
             }
-            case "goto" -> a.only("pos", "via", "sprint");
-            case "follow" -> a.only("uuid", "ticks", "sprint");
+            case "goto" -> {
+                a.only("pos", "via", "sprint");
+                a.pos("pos");
+            }
+            case "follow" -> {
+                a.only("uuid", "ticks", "sprint");
+                a.string("uuid");
+            }
             case "set_option" -> a.only("option", "value");
             case "bind_key" -> a.only("mapping", "key");
             case "reset_options" -> a.only("option");

@@ -233,7 +233,7 @@ final class Reads {
             return json("kind", "server", "minecraft", mods.get("minecraft"), "mods", mods,
                     "run", Bridge.runDirectory().toString(), "world_loaded", loaded(), "terrain", terrain,
                     "server", json("ready", ready(), "tick", tick, "frozen", frozen, "paused", false,
-                            "spawn", pos(spawn), "dimension", level().dimension.id),
+                            "spawn", pos(spawn), "dimension", level().dimension.id, "session", Bridge.EVENTS.session()),
                     "java_reload", JavaReload.flexibleHere() ? "any change" : "method bodies");
         }
         // Preserve mcdev's server fields for scripts. BTA single-player uses the client thread for simulation.

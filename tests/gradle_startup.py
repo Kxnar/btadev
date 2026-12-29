@@ -62,6 +62,21 @@ jar {
     finally:
         subprocess.run([home / "bin/btadev", "stop"], cwd=project, env=env, timeout=40)
 
+    # A mod can be present in Fabric's list and crash as soon as its first gameplay tick runs.
+    normal = mixin.read_text()
+    hook = "var game = (Minecraft) (Object) this;"
+    assert hook in normal
+    mixin.write_text(normal.replace(hook, hook + """
+        if (game.currentWorld != null) throw new IllegalStateException("btadev-tick-one");"""))
+    try:
+        crash = subprocess.run([home / "bin/btadev", "start", "--wait"], cwd=project, env=env,
+                               capture_output=True, text=True, timeout=180)
+        assert crash.returncode and json.loads(crash.stderr)["error"]["code"] == "startup_failed", crash
+        assert "btadev-tick-one" in crash.stderr, crash.stderr
+    finally:
+        mixin.write_text(normal)
+        subprocess.run([home / "bin/btadev", "stop"], cwd=project, env=env, capture_output=True, timeout=40)
+
     def refuse(option, reason):
         result = subprocess.run(["./gradlew", "--offline", "--no-daemon", "--no-configuration-cache",
                                  "--max-workers=2", "-I", home / "dev.gradle", "btadevClient", option],

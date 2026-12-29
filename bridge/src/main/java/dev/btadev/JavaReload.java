@@ -348,6 +348,17 @@ final class JavaReload {
             // Its class can also be left over from an earlier game.
             if (mixin && (next.before == null || !new NewMixins(jvm).applies(next.name))) UNLISTED.add(next.name);
             List<Class<?>> types = live.get(next.name);
+            // The launch JAR precedes the loose compiler output in Knot. Resolve an existing class
+            // without running its static initializer so its first use cannot see the stale JAR copy.
+            if (types == null && !mixin && next.before != null && !Arrays.equals(next.before, next.after)) {
+                try {
+                    types = List.of(Class.forName(next.name, false, JavaReload.class.getClassLoader()));
+                } catch (ClassNotFoundException missing) {
+                    // A newly compiled class may only exist in the output folder written below.
+                } catch (LinkageError error) {
+                    throw new Failure("restart_required", "cannot link " + next.name + " on this side: " + error);
+                }
+            }
             if (types == null) {
                 all.add(next);
                 unloaded.add(next);

@@ -319,7 +319,7 @@ fn with(because: Option<String>, message: &str) -> String {
 }
 
 fn error(code: &str, message: String, detail: Map<String, Value>) -> Error {
-    Error { code: code.into(), message, detail: (!detail.is_empty()).then(|| Value::Object(detail)) }
+    Error { code: code.into(), message, detail: (!detail.is_empty()).then_some(Value::Object(detail)) }
 }
 
 /// A managed launch has its own output and a snapshot of the old logs.
@@ -335,7 +335,7 @@ fn launch_detail(run: &Run, launch: &Value, held: bool) -> Value {
         detail["state"] = json!(if held { "starting" } else { "building" });
         detail["owner"] = json!(if launch["detached"] == true {
             "external"
-        } else if launch["owner_pid"] == std::process::id().to_string() {
+        } else if launch["owner_pid"].as_str().and_then(|pid| pid.parse().ok()) == Some(std::process::id()) {
             "this_server"
         } else {
             "another_server"

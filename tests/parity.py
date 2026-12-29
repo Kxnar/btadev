@@ -43,11 +43,27 @@ def regression(host, mod, dedicated):
         assert state("registry", registry="block", id="stone")["side"] == side
         assert world("command", command="time set 6000")["result"] == 1
         assert state("environment")["seed"] == 0
+        assert host.call("mc_reload", action="changed")["assets"]["skipped"] == "no_client"
     else:
         reads.check(host)
         print("Chunk residency, metadata, registry and tags", flush=True)
         settings.check(host)
         print("Temporary options, keys, conflicts and reset", flush=True)
+        # Fabric puts the launch JAR ahead of loose compiler output. Edit before the first call to Lamp.
+        source = mod / "src/main/java/example/Lamp.java"
+        code = source.read_text()
+        if ready["java_reload"] == "any change":
+            code = code.replace("Blocks.GLOWSTONE", "variant()").rstrip()[:-1]
+            code += "    static Block<?> variant() { return Blocks.BASALT; }\n}\n"
+        else:
+            code = code.replace("Blocks.GLOWSTONE", "Blocks.BASALT")
+        source.write_text(code)
+        assert "example.Lamp" in host.call("mc_reload", action="java")["replaced"]
+        world("setblock", pos=POS, block="stone")
+        host.call("mc_reload", action="tweak_set", id="lamp:lit", value=True)
+        assert state("block", pos=POS)["id"] == "minecraft:block/basalt"
+        host.call("mc_reload", action="tweak_reset", id="lamp:lit")
+        print("Java replacement before first class use", flush=True)
     world("setblock", pos=POS, block="chest")
     host.call("mc_trace", action="start")
     for tool, params in [

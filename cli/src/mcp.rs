@@ -19,7 +19,7 @@ watch. mc_run never stops that one. Calls act on a private test world. BTA singl
 need the revision from mc_tree. For more than a few steps use mc_batch, which runs btadev commands in one call, also test files: \
 {\"commands\":[\"interact 0 7 2\",\"wait screen ScreenContainer\",\"tree\",\"click slot 0 --revision {revision}\"]}. To wait for \
 time or any condition: mc_wait ticks and until. mc_state {\"target\":\"logs\"} has the game's log, and {\"target\":\"sounds\"} recent sound requests. \
-After editing assets or Java, call mc_reload, with changed for everything edited. For registry changes, restart_required, or code that already ran such \
+After editing assets, recipes or Java, call mc_reload, with changed for everything edited. For registry changes, restart_required, or code that already ran such \
 as registering a block or item, stop the game and start it again.";
 
 fn base64(bytes: &[u8]) -> String {

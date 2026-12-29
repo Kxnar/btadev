@@ -101,7 +101,6 @@ final class Screens {
 
     static void verify(Args a) {
         long expected = a.revision();
-        if (a.element("revision").getAsDouble() != expected) throw Failure.badRequest("revision must be a whole number");
         if (expected != tree().get("revision").getAsLong())
             throw new Failure("stale_screen", "the screen changed. Read tree again");
     }

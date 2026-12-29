@@ -399,7 +399,7 @@ pub fn tools() -> Vec<(&'static str, &'static str, Value)> {
         ("mc_record", "Film the game to a video file.", schema::<Record>()),
         ("mc_trace", "Find out which code takes the time in frames and ticks.", schema::<Trace>()),
         ("mc_batch", "Run several btadev commands and checks in one call, up to the first that fails. Much faster than one call each. Returns each step's result.", schema::<Batch>()),
-        ("mc_reload", "Apply edited assets or Java to the live game, or change a development value a mod exposes.", schema::<Reload>()),
+        ("mc_reload", "Apply edited Java, assets or recipes to the live game, or change a development value a mod exposes.", schema::<Reload>()),
     ]
 }
 

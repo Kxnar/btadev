@@ -157,13 +157,13 @@ fn code(text: &str, keep_strings: bool) -> String {
     while let Some(c) = rest.chars().next() {
         let length = if rest.starts_with("//") {
             rest.find(['\r', '\n']).unwrap_or(rest.len())
-        } else if rest.starts_with("/*") {
+        } else if let Some(comment) = rest.strip_prefix("/*") {
             out.push(' ');
-            rest[2..].find("*/").map_or(rest.len(), |i| i + 4)
+            comment.find("*/").map_or(rest.len(), |i| i + 4)
         } else {
             // A quoted text may hold what looks like a comment.
-            let length = if rest.starts_with("\"\"\"") {
-                rest[3..].find("\"\"\"").map_or(rest.len(), |i| i + 6)
+            let length = if let Some(block) = rest.strip_prefix("\"\"\"") {
+                block.find("\"\"\"").map_or(rest.len(), |i| i + 6)
             } else if c == '"' || c == '\'' {
                 let mut escaped = false;
                 let end = rest[1..].find(|n| {

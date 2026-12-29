@@ -2,7 +2,7 @@
 name = "btadev"
 version = "0.1.0"
 edition = "2024"
-description = "Drive a running Better than Adventure! client from a Gradle project"
+description = "Drive a Better than Adventure! client or dedicated server from a Gradle project"
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }

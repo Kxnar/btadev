@@ -1404,6 +1404,9 @@ fn reload_changed(run: &Run, all: &Reload, cancel: &Cancel) -> Result<Value, Err
     for (key, action) in [("java", ReloadAction::Java), ("data", ReloadAction::Data), ("assets", ReloadAction::Assets)] {
         match link::send(run, &Request::Reload(Reload { action: Some(action), ..all.clone() }), cancel) {
             Ok((result, _)) => out[key] = result,
+            Err(error) if action == ReloadAction::Assets && error.code == "no_client" => {
+                out[key] = json!({"skipped": "no_client"});
+            }
             Err(mut error) => {
                 error.message = format!("{key}: {}", error.message);
                 if out != json!({}) {

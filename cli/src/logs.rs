@@ -160,7 +160,7 @@ pub fn read(run: &Run, args: &State) -> Result<Value, Error> {
 
 /// The root cause in a stack trace: what the last exception says.
 pub(crate) fn cause(text: &str) -> Option<&str> {
-    text.lines().filter_map(|line| line.trim_start().strip_prefix("Caused by: ")).last().or_else(|| {
+    text.lines().filter_map(|line| line.trim_start().strip_prefix("Caused by: ")).next_back().or_else(|| {
         // Without one, the exception is on the line above its first frame.
         let lines: Vec<&str> = text.lines().collect();
         lines.iter().position(|line| line.trim_start().starts_with("at ")).and_then(|n| n.checked_sub(1)).map(|n| lines[n])

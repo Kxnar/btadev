@@ -24,7 +24,12 @@ final class Vulkan {
                     || !"vulkan".equals(System.getProperty("btaopt.renderer")))
                 throw new IllegalStateException("BTA Optimisations did not enable Vulkan. Check the mod and driver logs.");
             try {
-                backend = Class.forName("dev.kxnar.bta.vulkan.OpenGlOnVulkan");
+                // The released JAR and development builds use different package roots.
+                try {
+                    backend = Class.forName("btaoptimisations.vulkan.OpenGlOnVulkan");
+                } catch (ClassNotFoundException renamed) {
+                    backend = Class.forName("dev.kxnar.bta.vulkan.OpenGlOnVulkan");
+                }
             } catch (ClassNotFoundException e) {
                 throw incompatible(e);
             }
