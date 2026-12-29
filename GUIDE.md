@@ -132,6 +132,8 @@ btadev batch 'interact 0 7 2' 'wait screen ScreenContainer' tree 'click slot 0 -
 btadev test checks/lamp.btadev
 ```
 
+Set `timeout_ms` on `mc_batch` or `--timeout` on `batch` or `test` for a default game request timeout per step. A step can override it with its own `--timeout`.
+
 A `.btadev` file holds one step per line. Use `expect PATH == VALUE` on the last result, `let name = PATH` to keep a value, and `{name}` to reuse it. A failed check saves a picture and recent log warnings. See the [chest check](example/checks/chest.btadev).
 
 ## Inspect and control

@@ -1440,7 +1440,7 @@ pub fn run_verb(run: &Run, cli: Cli, cancel: &Cancel) -> Result<Output, Error> {
         Verb::Watch => return watch::watch(run, show).map(|()| Output::None),
         Verb::Test { files, fresh } => {
             let mut results = vec![];
-            let failures = scenario::test(run, files, *fresh, cancel, |result| results.push(result.clone()))?;
+            let failures = scenario::test(run, files, *fresh, cli.timeout, cancel, |result| results.push(result.clone()))?;
             if failures > 0 {
                 return Err(Error { code: "tests_failed".into(), message: format!("{failures} of {} files failed", files.len()), detail: Some(json!({"files": results})) });
             }
@@ -1528,13 +1528,13 @@ fn execute(cli: Cli) -> Result<(), Error> {
     let unwritten = |e: io::Error| Error::new("write_failed", e.to_string());
     // These print each result as soon as it is there.
     if let Verb::Test { files, fresh } = &cli.verb {
-        let failures = scenario::test(&run, files, *fresh, &Cancel::default(), |result| drop(print(result)))?;
+        let failures = scenario::test(&run, files, *fresh, cli.timeout, &Cancel::default(), |result| drop(print(result)))?;
         return if failures == 0 { Ok(()) } else { Err(Error::new("tests_failed", format!("{failures} of {} files failed", files.len()))) };
     }
     if let Verb::Batch { commands, keep_going, fresh } = cli.verb {
         let commands = if commands.is_empty() { io::stdin().lines().collect::<Result<_, _>>().map_err(unwritten)? } else { commands };
         validate_batch(&commands)?;
-        let failures = scenario::batch(&run, &commands, fresh, keep_going, &Cancel::default(), |step| drop(print(&step)))?;
+        let failures = scenario::batch(&run, &commands, fresh, keep_going, cli.timeout, &Cancel::default(), |step| drop(print(&step)))?;
         return if failures == 0 { Ok(()) } else { Err(Error::new("batch_failed", format!("{failures} of {} commands failed", commands.len()))) };
     }
     if let Verb::Clean { apply, runs, runs_only } = cli.verb {

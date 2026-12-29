@@ -371,6 +371,9 @@ def a_batch_is_one_call(project):
     server.call("mc_wait", **{"for": "ready"})
     done = server.call("mc_batch", commands=["state", "let game = pid", "expect pid == {game}", "wait ready"])
     assert [next(k for k in s if k != "step") for s in done["steps"]] == ["result", "ok", "ok", "result"], done
+    timed = server.call("mc_batch", commands=["state", "state --timeout 8s"], timeout_ms=4000)
+    first, second = [s["result"]["timeout_ms"] for s in timed["steps"]]
+    assert 0 < first <= 4000 < second <= 8000, timed
     failed = server.refused("batch_failed", "mc_batch", commands=["state", "expect pid == 0", "state"])
     assert failed.detail["steps"][-1]["error"]["code"] == "expectation_failed" and failed.detail["not_run"] == 1, failed
     server.call("mc_run", action="stop")

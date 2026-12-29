@@ -131,7 +131,7 @@ enum Done {
     Ignored(Error),
 }
 
-fn step(run: &Run, memory: &mut Memory, line: &str, cancel: &Cancel) -> Result<Done, Error> {
+fn step(run: &Run, memory: &mut Memory, line: &str, timeout_ms: Option<u64>, cancel: &Cancel) -> Result<Done, Error> {
     let raw = words(line)?;
     match raw.first().map(String::as_str) {
         None => return Ok(Done::Nothing),
@@ -159,7 +159,10 @@ fn step(run: &Run, memory: &mut Memory, line: &str, cancel: &Cancel) -> Result<D
         [first, rest @ ..] if first == "try" => (None, true, rest),
         all => (None, false, all),
     };
-    let result = crate::parse(command).and_then(|cli| crate::run_verb(run, cli.within()?, cancel)).and_then(|output| match output {
+    let result = crate::parse(command).and_then(|mut cli| {
+        cli.timeout = cli.timeout.or(timeout_ms);
+        crate::run_verb(run, cli.within()?, cancel)
+    }).and_then(|output| match output {
         Output::Json(value) => Ok(value),
         Output::Png(_) => Err(usage("in a file, shot needs --out FILE")),
         Output::None => Ok(Value::Null),
@@ -185,20 +188,20 @@ fn step(run: &Run, memory: &mut Memory, line: &str, cancel: &Cancel) -> Result<D
     }
 }
 
-fn reset(run: &Run, cancel: &Cancel) -> Result<(), Error> {
-    let request = request::Request::World(request::World { action: Some(request::WorldAction::Reset), ..Default::default() });
+fn reset(run: &Run, timeout_ms: Option<u64>, cancel: &Cancel) -> Result<(), Error> {
+    let request = request::Request::World(request::World { action: Some(request::WorldAction::Reset), timeout_ms, ..Default::default() });
     crate::dispatch(run, &request, cancel).map(|_| ())
 }
 
 /// Runs lines one after the other and reports each one's result. Returns how many failed.
-pub fn batch(run: &Run, lines: &[String], fresh: bool, keep_going: bool, cancel: &Cancel, mut report: impl FnMut(Value)) -> Result<usize, Error> {
+pub fn batch(run: &Run, lines: &[String], fresh: bool, keep_going: bool, timeout_ms: Option<u64>, cancel: &Cancel, mut report: impl FnMut(Value)) -> Result<usize, Error> {
     if fresh {
-        reset(run, cancel)?;
+        reset(run, timeout_ms, cancel)?;
     }
     let mut memory = Memory::default();
     let mut failures = 0;
     for line in lines {
-        let (key, value) = match step(run, &mut memory, line, cancel) {
+        let (key, value) = match step(run, &mut memory, line, timeout_ms, cancel) {
             Ok(Done::Nothing) if words(line).is_ok_and(|w| w.is_empty()) => continue,
             Ok(Done::Nothing) => ("ok", json!(true)),
             Ok(Done::Result(value)) => ("result", value),
@@ -238,7 +241,7 @@ fn evidence(run: &Run, file: &Path, since: Option<String>) -> Value {
 }
 
 /// Runs each file to its first failure, with `fresh` in a new world. Returns how many failed.
-pub fn test(run: &Run, files: &[PathBuf], fresh: bool, cancel: &Cancel, mut report: impl FnMut(&Value)) -> Result<usize, Error> {
+pub fn test(run: &Run, files: &[PathBuf], fresh: bool, timeout_ms: Option<u64>, cancel: &Cancel, mut report: impl FnMut(&Value)) -> Result<usize, Error> {
     let mut failures = 0;
     for file in files {
         let text = fs::read_to_string(file).map_err(|e| usage(format!("{}: {e}", file.display())))?;
@@ -251,10 +254,10 @@ pub fn test(run: &Run, files: &[PathBuf], fresh: bool, cancel: &Cancel, mut repo
         let mut failure = None;
         let mut ignored = vec![];
         if fresh {
-            reset(run, cancel)?;
+            reset(run, timeout_ms, cancel)?;
         }
         for (number, line) in text.lines().enumerate() {
-            let done = step(run, &mut memory, line, cancel);
+            let done = step(run, &mut memory, line, timeout_ms, cancel);
             if let Ok(Done::Ignored(error)) = &done {
                 ignored.push(json!({"line": number + 1, "step": line.trim(), "error": error}));
             }

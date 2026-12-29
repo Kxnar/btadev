@@ -48,7 +48,7 @@ while True:
             time.sleep(0.3)
             answer(connection, {"result": {"ready": True}})
         elif request["tool"] == "mc_state":
-            answer(connection, {"result": {"kind": "client", "client": {"ready": True}, "pid": os.getpid()}})
+            answer(connection, {"result": {"kind": "client", "client": {"ready": True}, "pid": os.getpid(), "timeout_ms": request["timeout_ms"]}})
         elif request["tool"] == "mc_act":
             crash()
             sys.exit(1)

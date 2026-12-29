@@ -61,10 +61,13 @@ fn call(launches: &Launches, params: &Value, cancel: &Cancel) -> Result<Vec<Valu
     }
     if name == "mc_batch" {
         let batch: Batch = serde_json::from_value(args).map_err(|e| Error::new("bad_request", e.to_string()))?;
+        if batch.timeout_ms.is_some_and(|ms| ms == 0 || u128::from(ms) > crate::link::MAX_TIMEOUT.as_millis()) {
+            return Err(crate::usage("timeout_ms must be between 1 and 3600000"));
+        }
         let lines = batch.commands;
         crate::validate_batch(&lines)?;
         let mut steps = vec![];
-        let failed = scenario::batch(&launches.run()?, &lines, batch.fresh, batch.keep_going, cancel, |step| steps.push(step))?;
+        let failed = scenario::batch(&launches.run()?, &lines, batch.fresh, batch.keep_going, batch.timeout_ms, cancel, |step| steps.push(step))?;
         if failed > 0 {
             let message = format!("{failed} of {} commands failed", lines.len());
             return Err(Error { code: "batch_failed".into(), message, detail: Some(json!({"steps": steps, "not_run": lines.len().saturating_sub(steps.len())})) });
@@ -162,7 +165,8 @@ mod tests {
             ("mc_run", json!({"action":"status","server":false})),
             ("mc_run", json!({"action":"stop","size":"800x600"})),
             ("mc_run", json!({"action":"start","fresh":null})),
-            ("mc_batch", json!({"commands":["state"],"timeout_ms":1})),
+            ("mc_batch", json!({"commands":["state"],"timeout_ms":0})),
+            ("mc_batch", json!({"commands":["state"],"timeout_ms":3600001})),
             ("mc_batch", json!({"commands":[],"fresh":true})),
             ("mc_batch", json!({"commands":["state","invalid"],"fresh":true})),
             ("mc_state", json!([])),
@@ -177,7 +181,7 @@ mod tests {
         let tools = tools();
         let schema = |name| &tools.iter().find(|t| t.0 == name).unwrap().2;
         assert_eq!(schema("mc_run")["properties"]["server"]["type"], "boolean");
-        assert!(schema("mc_batch")["properties"].get("timeout_ms").is_none());
+        assert_eq!(schema("mc_batch")["properties"]["timeout_ms"]["type"], "integer");
         assert_eq!(schema("mc_batch")["required"], json!(["commands"]));
     }
 

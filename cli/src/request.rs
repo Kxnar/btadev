@@ -359,6 +359,8 @@ pub struct Batch {
     /// Reset the test world first.
     #[serde(default)]
     pub fresh: bool,
+    /// Default game request timeout for each command, 1..3600000 ms. An explicit --timeout on a step wins.
+    pub timeout_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
